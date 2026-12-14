@@ -56,7 +56,7 @@ Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DG
 | **128K** | **10,692.2 tok/s** | 12.38 s | 131,090 |
 | **256K** | **10,561.1 tok/s** | 24.95 s | 262,161 |
 
-### Quality & optional `DSGB10_OEA=4,12,9` (16 concurrent streams, `temperature=0`)
+### Quality & optional `OEA=4,12,9` (16 concurrent streams, `temperature=0`)
 
 `OEA=off` is the default for strictly lossless multi-user serving. Setting `OEA=4,12,9` in `scripts/local.sh` adds ~15–16% multi-user throughput (never activates for a single user) with no measured accuracy drop across 298 paired tasks:
 
