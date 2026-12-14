@@ -2,6 +2,16 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased — Prefix Reuse for Image Turns (`#41`)
+
+- **Image turns reuse their prefix (`frontend/src/{session,server}.rs`, `engine/server/serve.cpp`, `docs/vision.md`):**
+  - Ported upstream [`Picom-code/pico-dgx-ds4#41`](https://github.com/Picom-code/pico-dgx-ds4/pull/41) (`@imadcat`, a rebase of `@thkempka`'s `#9`). A request with images now plans against the session table like a text request (`plan_images`), reusing a prefix only when every image span inside it has the same `(start, rows, sha256)`; the session is kept (`kFlagKeep`), so an agent's next turn no longer re-prefills its whole transcript once a screenshot is in it.
+  - `serve.cpp images()` broadcasts and injects only the spans that end after the reused prefix; a fully reused turn sends no image rows over the ring.
+  - Integrated with this tree's `fork_pins`/`PlanGuard` and eviction-on-`finish()`: the image path takes the same `PlanGuard` as the text path, and `finish_images()` returns evicted sessions for release.
+  - The session table file format is bumped `DSFT0001` → `DSFT0002` (sessions carry their spans); the first start after upgrading refuses the old table, which costs one cold turn per conversation.
+- **Encoder span-row cache (`tools/vision/vision_encoder.py`, `scripts/{config,common}.sh`):**
+  - `--cache-mb` (new `VISION_CACHE_MB`, default `1024`, `0` = off) keeps encoded rows by image sha256 in host RAM, so a repeated image skips the ViT. Tests: `tools/vision/test_encoder_cache.py`.
+
 ## 2026-12-14 — `DERISKED=0|1` Weight Selection Flag
 
 - **DERISKED weight toggle (`scripts/{config,common,banner}.sh`, `start.sh`, `scripts/local.sh.example`, `README.md`):**

@@ -296,13 +296,14 @@ start_vision_encoder() {
   local vlog="$HOME/dsgb10/service/logs/vision.log"
   mkdir -p "$vdir" "$(dirname "$vlog")"
   stop_vision_encoder || true
-  log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS})..."
+  log "Starting vision/video side-encoder on 127.0.0.1:${VISION_PORT} (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
   setsid nohup "$vpy" "$vscript" \
     --model "$CHECKPOINT_DIR" \
     --host 127.0.0.1 \
     --port "$VISION_PORT" \
     --max-images "$VISION_MAX_IMAGES" \
     --max-rows "$VISION_MAX_ROWS" \
+    --cache-mb "$VISION_CACHE_MB" \
     > "$vlog" 2>&1 < /dev/null 9>&- &
   local vpid=$!
   echo "$vpid" > "$vdir/vision.pid"

@@ -59,6 +59,7 @@ fi
 : "${VISION_MAX_IMAGES:=50}"        # max images/frames per request (up to 100)
 : "${VISION_MAX_ROWS:=55000}"       # max image tokens per request (~50 full-res images)
 : "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
+: "${VISION_CACHE_MB:=1024}"        # host-RAM cache of encoded image rows, keyed by image sha256 (0 = off)
 : "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
 
 # --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------

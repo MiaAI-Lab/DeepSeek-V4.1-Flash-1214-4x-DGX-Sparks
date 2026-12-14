@@ -153,6 +153,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
 | `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |
 | `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
+| `VISION_CACHE_MB` | `1024` | Host-RAM cache of encoded image rows by image sha256, so a repeated image skips the ViT (`0` to disable) |
 | `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
@@ -174,6 +175,7 @@ See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and li
   - [`@meanaverage`](https://github.com/meanaverage) and [`@piresbruno`](https://github.com/piresbruno) — PRs [`#39`](https://github.com/Picom-code/pico-dgx-ds4/pull/39) and [`#49`](https://github.com/Picom-code/pico-dgx-ds4/pull/49) (`/metrics` Prometheus and sparkDash counters and timings).
   - [`@mfellner`](https://github.com/mfellner) — PR [`#47`](https://github.com/Picom-code/pico-dgx-ds4/pull/47) (Anthropic Messages API `/v1/messages` and `/v1/messages/count_tokens`).
   - [`@cawilliamson`](https://github.com/cawilliamson) — PR [`#37`](https://github.com/Picom-code/pico-dgx-ds4/pull/37) (Engram `io-wq` workers off the reader's CPU).
+  - [`@thkempka`](https://github.com/thkempka) and [`@imadcat`](https://github.com/imadcat) — PRs [`#9`](https://github.com/Picom-code/pico-dgx-ds4/pull/9) and [`#41`](https://github.com/Picom-code/pico-dgx-ds4/pull/41) (prefix reuse for image turns, encoder span-row cache).
   - [`@cryptobandit-builds`](https://github.com/cryptobandit-builds) — PR [`#55`](https://github.com/Picom-code/pico-dgx-ds4/pull/55) (opt-in `--engram-prefault` startup row-cache commit).
   - [`@MiaAI-Lab`](https://github.com/MiaAI-Lab) — PRs [`#4`](https://github.com/Picom-code/pico-dgx-ds4/pull/4), [`#5`](https://github.com/Picom-code/pico-dgx-ds4/pull/5), and [`#6`](https://github.com/Picom-code/pico-dgx-ds4/pull/6) (thinking options, 100-image requests, video input), plus the `DeepSeek-V4.1-Flash-1214` recipe harness (`start.sh`, `start-switchless.sh`, `stop.sh`, `status.sh`, `scripts/`).
 - **Validation suite (`tools/validate/`, Apache-2.0):** Eduardo Florencio (`anthropiccheck.py`), Alexbob0 (`end_of_turn.py`), and Mia's AI Lab (`validate.py`, `toolcheck.py`, `prompt_reuse.py`, `prefix_fanout.py`, `needle.py`, `client.py`, `checklib.py`).
