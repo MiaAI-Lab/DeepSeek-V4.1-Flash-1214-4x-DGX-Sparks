@@ -474,8 +474,8 @@ supervise() {
       kill -9 "$R0"
       KILL_AT=$((now + 3600))
     fi
-    # every minute: ranks 1-3 still running (a worker that died between requests fails rank 0 only at
-    # the next request), and the logs
+    # every minute: ranks 1-3 still running (a worker whose process dies takes rank 0 with it at once,
+    # but one whose box went without closing its sockets fails rank 0 only at the next request), and the logs
     if ((now - last_w >= 60)); then
       last_w=$now
       if [ "$READY" = 1 ] && ((KILL_AT == 0)); then

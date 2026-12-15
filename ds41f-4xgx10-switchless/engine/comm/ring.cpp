@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "comm/peers.h"
 #include "common/check.h"
 
 #define CU_CHECK(x)                                                         \
@@ -457,6 +458,11 @@ struct Ring::Impl {
 
   void bootstrap();
   void proxy_loop();
+  void check_peers();
+  [[noreturn]] void leave(peers::Verdict v);
+  void put(const void* p, size_t n);
+  void get(void* p, size_t n);
+  std::string describe();
   bool post_chain(Link& l, ibv_send_wr* wrs, int n);
   int poll(Link& l);
   void post_direct(uint64_t seq, uint32_t n, uint32_t op);
@@ -553,18 +559,23 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   D.depart = I.d_counters + 1;
 
   I.tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
-  barrier();  // every QP is ready to receive before anyone sends
-  if (o.mode != Options::kLoopNone) I.proxy = std::thread([&I] {
-    if (I.opt.proxy_cpu >= 0) {
-      cpu_set_t cs;
-      CPU_ZERO(&cs);
-      CPU_SET(I.opt.proxy_cpu, &cs);
-      pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
-    }
-    if (I.opt.mode == Options::kRing) I.proxy_loop();
-    else I.loopback_loop();
-  });
-  barrier();
+  // a barrier (every QP is ready to receive before anyone sends), the proxy, a barrier: peers::kUp
+  for (const peers::Step s : peers::kUp) switch (s) {
+    case peers::Step::kBarrier: barrier(); break;
+    case peers::Step::kStartProxy:
+      if (o.mode != Options::kLoopNone) I.proxy = std::thread([&I] {
+        if (I.opt.proxy_cpu >= 0) {
+          cpu_set_t cs;
+          CPU_ZERO(&cs);
+          CPU_SET(I.opt.proxy_cpu, &cs);
+          pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+        }
+        if (I.opt.mode == Options::kRing) I.proxy_loop();
+        else I.loopback_loop();
+      });
+      break;
+    default: die("comm: step %d is none of a ring's start", (int)s);
+  }
   if (o.verbose || I.direct)
     std::fprintf(stderr, "comm: rank %d (%s) up, region %zu bytes, cap %zu, mtu %d%s\n", I.rank,
                  I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,
@@ -577,21 +588,28 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
 
 Ring::~Ring() {
   Impl& I = *impl_;
-  barrier();
-  I.stop = true;
-  if (I.proxy.joinable()) I.proxy.join();
-  barrier();
-  for (int d = 0; d < kDomains; d++) {
-    close_link(I.to_next[d]);
-    close_link(I.to_prev[d]);
-    if (I.to_opp[d].ctx) close_link(I.to_opp[d]);
+  // a barrier, the proxy stopped and joined, a barrier, and only then the sockets: peers::kDown
+  for (const peers::Step s : peers::kDown) switch (s) {
+    case peers::Step::kBarrier: barrier(); break;
+    case peers::Step::kStopProxy: I.stop = true; break;
+    case peers::Step::kJoinProxy:
+      if (I.proxy.joinable()) I.proxy.join();
+      break;
+    case peers::Step::kClose:
+      for (int d = 0; d < kDomains; d++) {
+        close_link(I.to_next[d]);
+        close_link(I.to_prev[d]);
+        if (I.to_opp[d].ctx) close_link(I.to_opp[d]);
+      }
+      free_region(I.region);
+      cudaFree(I.d_seq);
+      cudaFree(I.d_counters);
+      if (I.sock_next >= 0) close(I.sock_next);
+      if (I.sock_prev >= 0) close(I.sock_prev);
+      if (I.sock_listen >= 0) close(I.sock_listen);
+      break;
+    default: die("comm: step %d is none of a ring's stop", (int)s);
   }
-  free_region(I.region);
-  cudaFree(I.d_seq);
-  cudaFree(I.d_counters);
-  if (I.sock_next >= 0) close(I.sock_next);
-  if (I.sock_prev >= 0) close(I.sock_prev);
-  if (I.sock_listen >= 0) close(I.sock_listen);
 }
 
 int Ring::rank() const { return impl_->rank; }
@@ -639,6 +657,32 @@ void Ring::Impl::bootstrap() {
   }
 }
 
+// The main thread's writes (to the next rank) and reads (from the previous one) once the ring is up:
+// barrier and allgather_host. A neighbour that has gone ends them as it ends the proxy's look (peers::lost:
+// exit 3 and no core), and a read that waits sees it before that look does; they used to abort ("socket
+// read: peer closed"), with a core where cores are written, and a write to die of SIGPIPE.
+void Ring::Impl::put(const void* p, size_t n) {
+  const char* c = (const char*)p;
+  while (n) {
+    ssize_t w = send(sock_next, c, n, MSG_NOSIGNAL);
+    if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) leave(peers::lost(peers::kNext));
+    if (w <= 0) die("socket write: %s", strerror(errno));
+    c += w;
+    n -= w;
+  }
+}
+
+void Ring::Impl::get(void* p, size_t n) {
+  char* c = (char*)p;
+  while (n) {
+    ssize_t r = read(sock_prev, c, n);
+    if (r == 0 || (r < 0 && errno == ECONNRESET)) leave(peers::lost(peers::kPrev));
+    if (r < 0) die("socket read: %s", strerror(errno));
+    c += r;
+    n -= r;
+  }
+}
+
 // Token twice round the ring: the first lap proves everyone arrived, the second releases them.
 void Ring::barrier() {
   Impl& I = *impl_;
@@ -646,11 +690,11 @@ void Ring::barrier() {
   char t = 0;
   for (int lap = 0; lap < 2; lap++) {
     if (I.rank == 0) {
-      send_all(I.sock_next, &t, 1);
-      recv_all(I.sock_prev, &t, 1);
+      I.put(&t, 1);
+      I.get(&t, 1);
     } else {
-      recv_all(I.sock_prev, &t, 1);
-      send_all(I.sock_next, &t, 1);
+      I.get(&t, 1);
+      I.put(&t, 1);
     }
   }
 }
@@ -666,13 +710,15 @@ void Ring::allgather_host(const void* mine, void* all, size_t n) {
   memcpy(a + I.rank * n, mine, n);
   for (int step = 0; step < kRanks - 1; step++) {
     int out = (I.rank - step + kRanks) % kRanks, in = (I.rank - step - 1 + kRanks) % kRanks;
-    send_all(I.sock_next, a + out * n, n);
-    recv_all(I.sock_prev, a + in * n, n);
+    I.put(a + out * n, n);
+    I.get(a + in * n, n);
   }
 }
 
-std::string Ring::describe() const {
-  Impl& I = *impl_;
+std::string Ring::describe() const { return impl_->describe(); }
+
+std::string Ring::Impl::describe() {
+  Impl& I = *this;
   char b[1024];
   int o = snprintf(b, sizeof b,
                    "rank %d proxy: next_post %lu relay(prev %lu next %lu) done(prev %lu next %lu) posted %lu "
@@ -709,6 +755,45 @@ int Ring::Impl::poll(Link& l) {
     }
   }
   return n;
+}
+
+// A rank that exits, however it does (SIGKILL too), has its bootstrap sockets closed by its kernel, and
+// its two neighbours see that here; nothing else tells them: a collective waits on the dead rank's flags
+// for ever, and only a rank that writes to it gets a completion error. The neighbours leave, which closes
+// their sockets, so the opposite rank follows: the ring is down well under a second after the death (0.4 s
+// measured at the client), not after the step watchdog (which the engine arms only inside a step). Only
+// the closing of a socket counts, never time, so a long step, a long load and an idle ring are all the
+// same to it; a clean stop closes no socket before every proxy has ended (~Ring's barriers). What to do
+// with what the sockets show is peers.h's (tests/peers_model.cpp). It does not help where no socket
+// closes: a rank that aborts where cores are written keeps its sockets open until the core is (then the
+// step watchdog is what is left), and a box that loses power or a cable sends nothing, which an idle ring
+// never notices (no watchdog is armed outside a step).
+void Ring::Impl::check_peers() {
+  const short ask = (short)((peers::kWatch & peers::kClosed ? POLLRDHUP : 0) | (peers::kWatch & peers::kData ? POLLIN : 0));
+  pollfd pf[2] = {{sock_next, ask, 0}, {sock_prev, ask, 0}};
+  if (::poll(pf, 2, 0) <= 0) return;
+  const auto seen = [](short re) {
+    return (re & (POLLRDHUP | POLLHUP | POLLERR) ? peers::kClosed : 0u) | (re & POLLIN ? peers::kData : 0u);
+  };
+  const peers::Verdict v = peers::check(seen(pf[0].revents), seen(pf[1].revents));
+  if (v.gone != peers::kNone) leave(v);
+}
+
+// The exit for a neighbour's death: status 3 and no core (the fault is in another rank, and writing one
+// would hold this rank's sockets open meanwhile). The neighbour named may itself have left for a rank
+// beyond it. This rank's proxy and flag state goes with it: when one rank's watchdog ends a hung step,
+// the others leave here before theirs print it.
+void Ring::Impl::leave(peers::Verdict v) {
+  static std::atomic<bool> leaving{false};
+  if (leaving.exchange(true)) for (;;) pause();  // the other thread is on its way out: its shutdown woke this one's read
+  std::fprintf(stderr, "%scomm: rank %d: rank %d closed its socket (it or a rank beyond it left the ring); leaving the ring\n",
+               describe().c_str(), rank, v.gone == peers::kPrev ? prev : next);  // the reason last: the service logs the tail
+  std::fflush(stderr);
+  if (v.shut) {  // the neighbours hear of it now, not after this process is torn down
+    shutdown(sock_next, SHUT_RDWR);
+    shutdown(sock_prev, SHUT_RDWR);
+  }
+  _exit(3);
 }
 
 // Posts a chain of work requests; signals its last one if the queue has gone 256 without a
@@ -1039,10 +1124,10 @@ void Ring::Impl::loopback_loop() {
 // without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
 void Ring::Impl::proxy_loop() {
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
-  uint64_t last_work = now_ns();
+  uint64_t last_work = now_ns(), last_peers = last_work;
   unsigned rounds = 0;
   bool worked = false;
-  while (!stop.load(std::memory_order_relaxed)) {
+  while (peers::proxy_runs(stop.load(std::memory_order_relaxed))) {
     {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1093,13 +1178,17 @@ void Ring::Impl::proxy_loop() {
       if (poll(to_prev[d])) worked = true;
       if (direct && poll(to_opp[d])) worked = true;
     }
-    if (backoff_ns && ++rounds == 1024) {
+    if (++rounds >= 1024) {
       rounds = 0;
       const uint64_t t = now_ns();
-      if (worked) {
+      if (t - last_peers > 10 * 1000000ull) {  // one system call every 10 ms, off the hot path
+        last_peers = t;
+        check_peers();
+      }
+      if (backoff_ns && worked) {
         last_work = t;
         worked = false;
-      } else if (t - last_work > backoff_ns) {
+      } else if (backoff_ns && t - last_work > backoff_ns) {
         static const bool deep_idle = !getenv("DSGB10_PROXY_DEEP_IDLE") || atoi(getenv("DSGB10_PROXY_DEEP_IDLE")) != 0;
         const uint64_t idle_ns = t - last_work;
         const unsigned sleep_us = (deep_idle && idle_ns > 5 * backoff_ns)

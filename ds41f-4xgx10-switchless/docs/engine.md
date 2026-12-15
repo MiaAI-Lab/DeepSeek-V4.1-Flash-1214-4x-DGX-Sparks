@@ -57,8 +57,9 @@ read batch. Startup ([main.cpp](../engine/server/main.cpp)), in order:
    rank makes a file of the smallest offer.
 7. A barrier, then the main thread pins itself to CPU 15, and each rank logs its free device memory,
    MemAvailable and resident size (again at `done` / `stopped`). A watchdog thread kills the process
-   when one step runs longer than `--step-timeout` seconds (a collective whose peer died spins
-   forever).
+   when one step runs longer than `--step-timeout` seconds (a collective whose peer hangs, or went
+   without closing its sockets, spins forever; a peer whose process died closes them, and every rank
+   leaves the ring at once: [ring.md](ring.md), `check_peers`).
 
 All four are ready about 43 s after start with the full model. A server at its defaults then has
 18.7–20.2 GiB of device memory free per rank (2026-10-12, after the model files' cache was dropped),
@@ -395,7 +396,7 @@ them take 3.76 GiB per rank at 4096 rows and 4.89 GiB at 8192, of which 1.68 GB 
 slices for all 40 layers. Serve and the golden modes with `--big` make them at startup
 (`Model::prefill_init`), other callers on the first prefill. Every rank allocates its share first and
 the ranks meet at a host barrier before the weights are gathered: a rank that cannot allocate dies
-with CUDA's error and the others with "peer closed" at the barrier, instead of waiting in a
+with CUDA's error and the others leave the ring at the barrier (exit 3), instead of waiting in a
 collective. Rank 0 then logs every rank's free device memory (`free device memory after the prefill
 buffers, ranks 0-3: …`).
 
@@ -873,8 +874,10 @@ What it does:
   dsfront's gate, up to `DSGB10_HOLD_S`, and then gets 503 with `Retry-After`
   ([Borrowing the ring](#borrowing-the-ring)).
 - **Failures.**
-  - Rank 0 is the engine's health: it exits when a peer dies or a step hangs (the step watchdog).
-  - A worker that dies between requests would fail rank 0 only at the next request, so the supervisor
+  - Rank 0 is the engine's health: it exits when a peer dies (at once, in a request or idle: the dead
+    rank's sockets close and every rank leaves the ring, exit 3) or a step hangs (the step watchdog).
+  - A worker that goes without closing its sockets (its box loses power or a cable) would fail rank 0
+    only at the next request's watchdog, so the supervisor
     checks ranks 1–3 every minute and stops rank 0 (SIGTERM; `kill -9` 30 s later) when one is gone.
   - Rank 0 must listen within 600 s of its start (`READY_S`).
   - The engine restarts, all four ranks, 10, 30, 60, 120, then every 300 s after a failure. A run that
@@ -951,7 +954,9 @@ back in 0.17 s (B1; f9b2ed8). The address list's rules (every address bound befo
   sessions per step (B2) is merged but off (`--slots 1`): it buys fairness and first-token time, not
   throughput, and drafts across sessions (B3) are estimated and parked, as the owner runs several agents
   only occasionally ([batching.md](batching.md)).
-- After a worker dies, the engine serves again about 74 s later. The requests in flight fail.
+- After a worker dies, the engine serves again about 74 s later (measured when only the minute's check
+  noticed, 13 s of it; rank 0 now exits when the worker does). The requests in flight fail, well under a
+  second after the death.
 - The hours-long soak, on a free ring. It should also show where the front-end's memory levels off.
 
 ### Borrowing the ring
