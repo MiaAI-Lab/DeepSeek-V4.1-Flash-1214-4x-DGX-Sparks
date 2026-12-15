@@ -21,6 +21,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 import argparse
 import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -384,6 +385,32 @@ def handle(req):
     return out, b"".join(blobs)
 
 
+def warm():
+    """One small image through measure and encode before the port listens, so that the first request does
+    not pay for what only happens once in a process: the weights read and put on the GPU (`load`), the
+    CUDA context, the libraries' first calls. Nothing of it is kept: not in the cache, not on the GPU.
+    64 x 64 is scaled up to the smallest grid an image gets (vision_min_pixels), the one of any small
+    picture. A failure is logged and the encoder serves anyway: a request would fail the same way and
+    say so to its client."""
+    t0 = time.time()
+    try:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (127, 127, 127)).save(buf, "PNG")
+        with _lock:
+            try:
+                patches, types, grid = measure(buf.getvalue())
+                span, g = encode(patches, types, grid)
+                rows = len(span.view(torch.int16).cpu().numpy().tobytes()) // (2 * span.shape[1])
+                del patches, types, span
+            finally:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        log(f"warm-up: {g[2]}x{g[3]} tokens ({rows} rows) in {time.time() - t0:.1f} s")
+    except Exception as e:  # noqa: BLE001
+        log("warm-up failed (the first image will say why):", repr(e))
+
+
 def recv_exact(s, n):
     b = bytearray()
     while len(b) < n:
@@ -447,8 +474,15 @@ def unloader():
 if __name__ == "__main__":
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+    # The port is bound first (a second encoder fails at once against one that already listens there) and
+    # listens only after the warm-up: the launchers take "the port accepts" as ready, and until then a
+    # connection is refused.
+    srv = S((a.host, a.port), H, bind_and_activate=False)
+    srv.server_bind()
+    warm()
+    _last = time.time()
     threading.Thread(target=unloader, daemon=True).start()
-    srv = S((a.host, a.port), H)
+    srv.server_activate()
     log(f"listening on {a.host}:{a.port}; image cache {a.cache_mb} MiB" if a.cache_mb > 0
         else f"listening on {a.host}:{a.port}; image cache off")
     srv.serve_forever()
