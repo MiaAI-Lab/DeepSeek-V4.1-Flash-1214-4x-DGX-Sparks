@@ -1164,7 +1164,7 @@ impl Drop for PlanGuard {
         if self.active {
             let evicted = {
                 let mut t = self.app.sessions.lock().unwrap();
-                t.abandon(self.session_id);
+                t.unplan(self.session_id);
                 t.unpin_fork(self.base_session_id)
             };
             for s in evicted {
@@ -1674,12 +1674,15 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass, received_at).await {
-            Ok(g) => g,
-            Err(e) => {
-                send_all(&tx, wire.error(&e)).await;
-                return;
-            }
+        let mut gen = tokio::select! {
+            r = start(&app, &p, pass, received_at) => match r {
+                Ok(g) => g,
+                Err(e) => {
+                    send_all(&tx, wire.error(&e)).await;
+                    return;
+                }
+            },
+            _ = tx.closed() => return, // client gone before the request was submitted (the encoder may still have its images)
         };
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
