@@ -356,6 +356,9 @@ def main():
                 "request_prefill_seconds_sum", "time_to_first_token_seconds_sum")
     check(all(after[name] == before[name] for name in complete),
           "an abandoned stream leaves completed request counters unchanged")
+    # a client that leaves while its prompt is read (10 s in the mock, over the 5 s waited here): no token to send it yet
+    stream({"messages": [{"role": "user", "content": "word " * 200000}]}, read_events=1)
+    wait_for_metrics(lambda m: m["requests_running"] == 0, "a stream abandoned during its prefill to release its gate pass")
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "still alive?"}]})
     check(s == 200 and b["choices"][0]["message"]["content"] == "Mock reply to: still alive?", "server answers after a disconnect")
 

@@ -1686,7 +1686,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         }
         let mut out = Vec::new();
         loop {
-            let end = gen.next(&mut out).await;
+            let end = tokio::select! {
+                end = gen.next(&mut out) => end,
+                _ = tx.closed() => return, // client gone during the prompt read; dropping gen cancels the request
+            };
             let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
                 Some(std::mem::take(&mut gen.stream_logprobs))
             } else {
