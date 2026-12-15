@@ -1182,7 +1182,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
-    let (plan, released, prediction, guard) = {
+    let (plan, prediction, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
@@ -1208,20 +1208,21 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
             };
+            // told to the engine here: a caller that is dropped meanwhile never sees this list
+            for s in released {
+                app2.engine.release(s);
+            }
             let guard = PlanGuard {
                 app: app2,
                 session_id: plan.session_id,
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, released, pred, guard)
+            (plan, pred, guard)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         drop(guard);
@@ -1331,7 +1332,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     let spans: Vec<(u32, u32, u64)> =
         starts.iter().zip(&enc.rows).zip(&enc.hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
-    let (plan, released, guard) = {
+    let (plan, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let want = spans.clone();
@@ -1340,20 +1341,20 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan_images(&text, &app2.tok, &want, &ids)
             };
+            for s in released {
+                app2.engine.release(s);
+            }
             let guard = PlanGuard {
                 app: app2,
                 session_id: plan.session_id,
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, released, guard)
+            (plan, guard)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         drop(guard);
