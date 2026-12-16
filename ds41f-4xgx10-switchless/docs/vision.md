@@ -163,10 +163,10 @@ request before, 1-4 ms after the first turn. The cache belongs to the encoder pr
 alone: the rows are a function of those bytes and of the checkpoint the process was started with, so another
 checkpoint, or a restart, starts empty.
 
-At start the encoder encodes one small image of its own before its port listens (`warm-up: 13x13 tokens (184 rows)
-in N s` in its log), so the weights are on the GPU and CUDA is initialised when the first request comes; without it
-that request waited for both. Nothing of that image stays in the cache or on the GPU; the port accepts about 9 s after the launch (8.9 s measured). A warm-up that fails is logged and
-the encoder serves anyway.
+At start the encoder listens at once and encodes one small image of its own before it serves (`warm-up: 13x13 tokens
+(184 rows) in N s` in its log), so the weights are on the GPU and CUDA is initialised when the first request is
+worked on; a request that arrives meanwhile waits for the warm-up and is answered after it. Nothing of that image stays
+in the cache or on the GPU. A warm-up that fails is logged and the encoder serves anyway.
 
 If the encoder is down, image requests answer 503 and text requests are unaffected. Tests: `tools/vision/imgtest.py`
 (correctness + TTFT), `tools/vision/conc_img.py` (8 users + one image / text control).
