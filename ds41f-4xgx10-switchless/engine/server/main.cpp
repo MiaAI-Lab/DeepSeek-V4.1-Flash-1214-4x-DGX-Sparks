@@ -134,6 +134,81 @@
 #include "server/serve.h"
 #include "weights/loader.h"
 
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+
+// ---- low-power waits (opt-in) -----------------------------------------------------------------------------------
+// Under load three host threads per rank spin at 100 % of a core while the GPU works: the step wait (Model::Impl::wait
+// polls the step's sample word), the ring proxy between collectives (comm/ring.cpp; its idle tier only acts after
+// milliseconds without traffic) and the Engram reader (engram/store.cpp: it spins up to 1 s after its last work, so
+// under traffic it never sleeps). With DSGB10_CUDA_YIELD=1 the CUDA driver yields instead of spinning while it waits on
+// the GPU (cudaDeviceScheduleYield); DSGB10_WAIT_YIELD=1, DSGB10_ENGRAM_YIELD=1 and DSGB10_PROXY_YIELD_US=N make the
+// three loops call sched_yield() between empty polls. Every sched_yield() of this process lands here: with
+// DSGB10_YIELD_WFE_NS=N > 0 it waits in WFET (wait for event with a deadline, FEAT_WFxT on the GB10's cores) for at most
+// N ns, so the core sits clock-gated between polls; every 256th call is still the real system call. Unset, 0, or a CPU
+// without FEAT_WFxT: the plain system call. DSGB10_YIELD_WFE_CONF=FILE: a live knob, the first integer in FILE replaces
+// N (re-read about once a second; 0 = the plain system call). Exported from the executable (server/CMakeLists.txt,
+// --export-dynamic-symbol) so the CUDA driver library's sched_yield() calls bind here too. All unset: stock behavior.
+namespace lowpower {
+std::atomic<int64_t> ticks{-1};  // -1 = not read yet, 0 = off
+std::atomic<uint64_t> last_reload{0};
+uint64_t frq = 1000000000ull;
+bool ok = false;
+const char* conf = nullptr;
+int64_t ticks_of(long ns) {
+  if (!ok || ns <= 0) return 0;
+  const int64_t t = (int64_t)((uint64_t)ns * frq / 1000000000ull);
+  return t > 0 ? t : 1;
+}
+int64_t init() {  // called again from main() after the --setenv flags are in the environment
+  int64_t t = 0;
+#if defined(__aarch64__)
+  const char* e = getenv("DSGB10_YIELD_WFE_NS");
+  ok = e && (getauxval(AT_HWCAP2) & (1ul << 31)) != 0;  // HWCAP2_WFXT
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+  conf = getenv("DSGB10_YIELD_WFE_CONF");
+  t = ticks_of(e ? atol(e) : 0);
+#endif
+  ticks.store(t, std::memory_order_relaxed);
+  return t;
+}
+void reload() {
+  if (!conf) return;
+  FILE* f = fopen(conf, "r");
+  if (!f) return;
+  long ns;
+  if (fscanf(f, "%ld", &ns) == 1) ticks.store(ticks_of(ns), std::memory_order_relaxed);
+  fclose(f);
+}
+}  // namespace lowpower
+
+extern "C" int sched_yield(void) noexcept {
+  static thread_local unsigned n;
+  int64_t t = lowpower::ticks.load(std::memory_order_relaxed);
+  if (t < 0) t = lowpower::init();
+#if defined(__aarch64__)
+  if (lowpower::ok) {
+    uint64_t now;
+    if ((++n & 0xFFF) == 0 && lowpower::conf) {
+      __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+      uint64_t last = lowpower::last_reload.load(std::memory_order_relaxed);
+      if (now - last > lowpower::frq && lowpower::last_reload.compare_exchange_strong(last, now)) {
+        lowpower::reload();
+        t = lowpower::ticks.load(std::memory_order_relaxed);
+      }
+    }
+    if (t > 0 && (n & 255)) {
+      __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+      const uint64_t dl = now + (uint64_t)t;
+      __asm__ volatile("mov x9, %0\n.inst 0xd5031009" : : "r"(dl) : "x9", "memory");  // wfet x9
+      return 0;
+    }
+  }
+#endif
+  return (int)syscall(SYS_sched_yield);
+}
+// ---- end of the low-power waits (part 1; part 2 is at the start of main()) ---------------------------------------
+
 namespace {
 
 using namespace srv;
@@ -597,9 +672,33 @@ int main(int argc, char** argv) {
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
   if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
   std::printf("\n");
+  // the low-power waits (part 2): their switches are read here, after --setenv, before any CUDA context exists (the
+  // schedule flag only applies to a context made after it)
+  {
+    const int64_t t = lowpower::init();
+    const char* y = getenv("DSGB10_CUDA_YIELD");
+    if (y && atoi(y) != 0) CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleYield));
+    const char* wy = getenv("DSGB10_WAIT_YIELD");
+    const char* ey = getenv("DSGB10_ENGRAM_YIELD");
+    if ((y && atoi(y) != 0) || t > 0 || getenv("DSGB10_PROXY_YIELD_US") || wy || ey)
+      std::printf("rank %d: low-power waits: CUDA %s, sched_yield %s (%s ns%s%s), proxy yield after %s us idle, "
+                  "step wait %s, Engram spin %s\n",
+                  a.rank, (y && atoi(y) != 0) ? "yields while it waits on the GPU" : "spins (stock)",
+                  t > 0 ? "waits in WFET" : (lowpower::ok ? "is the system call" : "is the system call (no WFxT or off)"),
+                  getenv("DSGB10_YIELD_WFE_NS") ? getenv("DSGB10_YIELD_WFE_NS") : "unset",
+                  lowpower::conf ? ", live knob " : "", lowpower::conf ? lowpower::conf : "",
+                  getenv("DSGB10_PROXY_YIELD_US") ? getenv("DSGB10_PROXY_YIELD_US") : "- (stock spin)",
+                  (wy && atoi(wy) != 0) ? "yields" : "spins (stock)", (ey && atoi(ey) != 0) ? "yields" : "spins (stock)");
+  }
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
+  if (const char* y = getenv("DSGB10_CUDA_YIELD"); y && atoi(y) != 0) {  // low-power waits: what the context got
+    unsigned fl = 0;
+    CUDA_CHECK(cudaGetDeviceFlags(&fl));
+    std::printf("rank %d: low-power waits: CUDA context schedule %s (flags 0x%x)\n", a.rank,
+                (fl & cudaDeviceScheduleMask) == cudaDeviceScheduleYield ? "yield" : "NOT yield", fl);
+  }
   model::Options mo;
   mo.max_ctx = a.max_ctx;
   mo.n_layers = a.layers;

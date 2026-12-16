@@ -1042,7 +1042,15 @@ void Ring::Impl::proxy_loop() {
   uint64_t last_work = now_ns();
   unsigned rounds = 0;
   bool worked = false;
+  // DSGB10_PROXY_YIELD_US=N > 0 (low-power waits, server/main.cpp): N microseconds after the last round that found
+  // work, every empty round ends in sched_yield(), a short WFET wait (DSGB10_YIELD_WFE_NS); within N us of work the
+  // proxy still spins, so a burst of collectives sees no added latency. Unset or 0: the busy poll.
+  const char* yv = getenv("DSGB10_PROXY_YIELD_US");
+  const uint64_t yield_ns = yv ? (uint64_t)std::max(0, atoi(yv)) * 1000ull : 0;
+  uint64_t last_did = now_ns();
   while (!stop.load(std::memory_order_relaxed)) {
+    const bool worked_before = worked;
+    worked = false;  // this round's own work (low-power waits), folded back below
     {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1092,6 +1100,12 @@ void Ring::Impl::proxy_loop() {
       if (poll(to_next[d])) worked = true;
       if (poll(to_prev[d])) worked = true;
       if (direct && poll(to_opp[d])) worked = true;
+    }
+    const bool did = worked;
+    worked = worked || worked_before;
+    if (yield_ns) {
+      if (did) last_did = now_ns();
+      else if (now_ns() - last_did > yield_ns) sched_yield();
     }
     if (backoff_ns && ++rounds == 1024) {
       rounds = 0;

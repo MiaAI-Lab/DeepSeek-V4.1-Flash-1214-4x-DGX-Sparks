@@ -69,6 +69,7 @@ fi
 # --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------
 : "${OEA:=off}"                       # off = strictly lossless multi-user MoE; set 4,12,9 for +15-16% c16 tok/s
 : "${END_EARLY:=1}"                 # 1 = send DONE on the step a request finishes (DSGB10_END_EARLY=1, lossless)
+: "${LOW_POWER_WAITS:=0}"           # 1 = the engine's busy host threads wait in WFET between polls instead of spinning (same tokens, cooler CPU)
 : "${COPY_DRAFTS:=1}"
 : "${GSAMPLE:=2}"
 : "${GCOUPLE:=0}"

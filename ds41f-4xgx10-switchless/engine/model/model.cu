@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <sched.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1239,10 +1240,14 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  // DSGB10_WAIT_YIELD=1 (low-power waits, server/main.cpp): a failed poll of the step's sample ends in sched_yield(),
+  // a WFET wait of at most DSGB10_YIELD_WFE_NS; unset: the busy poll, one core at 100 % for the whole step
+  static const bool wait_yield = getenv("DSGB10_WAIT_YIELD") && atoi(getenv("DSGB10_WAIT_YIELD")) != 0;
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
+    if (wait_yield) sched_yield();
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;
