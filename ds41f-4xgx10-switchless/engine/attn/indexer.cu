@@ -719,7 +719,9 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   extern __shared__ __align__(16) uint8_t dsm[];
   __shared__ int slen[kRows], sslot[kRows];  // each row's own scan length, and its slot
   __shared__ int ticket;
-  pdl_trigger();
+  // Defer pdl_trigger() past the inter-CTA spin barrier below: this kernel launches G = sms
+  // CTAs at 1 CTA/SM (kDenseSmem ~82 KiB, 1024 threads), so releasing the dependent PDL kernel
+  // early can occupy freed SMs before all G CTAs reach a.scratch == G and deadlock the barrier.
   pdl_wait();
   const ScoreArgs& s = a.sc;
   const int R = s.rows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -826,6 +828,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     while (ld_acquire(a.scratch) < (uint32_t)G) __nanosleep(32);
   __syncthreads();
   __threadfence();
+  pdl_trigger();
   uint16_t* ckey = reinterpret_cast<uint16_t*>(dsm);
   uint32_t* cidx = reinterpret_cast<uint32_t*>(dsm + kDenseCand * 2);
   uint16_t* blist = reinterpret_cast<uint16_t*>(dsm + kDenseCand * 6);
