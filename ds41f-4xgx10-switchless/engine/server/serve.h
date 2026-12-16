@@ -29,7 +29,7 @@ struct ServeOptions {
   // chunks between the other requests' work, not whole while they wait. After each chunk the server takes
   // what the front-end sent (a read of one chunk runs at once), and the requests decoding get weave_ms of
   // steps. Several reads take the chunks in turn, the one with the fewest rows left first, the one that
-  // waited longest every fourth. The reads keep most of the time, as before (prefill first): at
+  // arrived first every fourth. The reads keep most of the time, as before (prefill first): at
   // 250 ms a read during decodes takes ~1.4 times its time alone, at 1000 ms twice or more. A pause costs
   // the requests decoding about 70 ms of steps. A read keeps its slot: when reads hold every slot the others wait for
   // one to end, as before. 0: no interleave (a read runs whole, as before). CED serving only.
