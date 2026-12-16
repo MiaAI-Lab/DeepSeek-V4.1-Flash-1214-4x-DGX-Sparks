@@ -7,6 +7,16 @@
 
 namespace srv::weave {
 
+// A span ending at the confirmed restart point is already in KV. A partial hit
+// still installs image rows in the model shared by all reads.
+constexpr bool needs_image_rows(uint32_t start, uint32_t rows, int pos) {
+  return uint64_t(start) + rows > uint64_t(pos);
+}
+
+constexpr bool can_interleave(int weave_ms, bool ced, bool owns_images) {
+  return weave_ms > 0 && ced && !owns_images;
+}
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // A prompt read in progress, as the decisions see it.

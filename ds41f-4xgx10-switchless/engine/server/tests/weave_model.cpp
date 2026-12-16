@@ -278,7 +278,22 @@ bool turns() {
   return true;
 }
 
+// Same span decisions as the image upload and whole-read guards.
+static bool image_turns() {
+  using namespace srv::weave;
+  const auto eligible = [](int restart, bool appended) {
+    const bool installed = needs_image_rows(20, 100, restart) ||
+                           (appended && needs_image_rows(500, 60, restart));
+    return can_interleave(100, true, installed);
+  };
+  return eligible(120, false) && eligible(300, false) && !eligible(119, false) &&
+         !eligible(0, false) && !eligible(120, true) && !eligible(559, true) &&
+         eligible(560, true) && !can_interleave(0, true, false) &&
+         !can_interleave(100, false, false) && can_interleave(100, true, false);
+}
+
 int main() {
+  if (!image_turns()) return std::printf("image restart boundary failed\n"), 1;
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
   std::map<Key, bool> seen;
   std::deque<Node> queue;
