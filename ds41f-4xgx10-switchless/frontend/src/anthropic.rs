@@ -272,14 +272,41 @@ fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall) ->
         }
     }
     let had_results = !results.is_empty();
-    out.append(&mut results);
-    if !parts.is_empty() || !had_results {
-        let content = if parts.iter().all(|p| p["type"] == "text") {
-            json!(parts.iter().map(|p| p["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n\n"))
-        } else {
-            Value::Array(parts)
-        };
-        out.push(json!({"role": "user", "content": content}));
+    let is_system_reminder = |t: &str| {
+        let trimmed = t.trim();
+        trimmed.is_empty() || (trimmed.starts_with("<system-reminder>") && trimmed.ends_with("</system-reminder>"))
+    };
+    let only_reminders = !parts.is_empty()
+        && parts.iter().all(|p| p["type"] == "text" && is_system_reminder(p["text"].as_str().unwrap_or("")));
+    if had_results && only_reminders {
+        // Claude Code appends <system-reminder> blocks in the same user message as tool_result.
+        // Emitting them as a separate role=user message advances find_last_user_index() under
+        // 1017/1214 encoding, stripping prior interleaved reasoning_content and breaking KV prefix
+        // reuse across multi-step tool chains. Keep them attached to the last tool result instead.
+        let joined = parts
+            .iter()
+            .map(|p| p["text"].as_str().unwrap_or("").trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !joined.is_empty() {
+            if let Some(last) = results.last_mut().and_then(Value::as_object_mut) {
+                let prev = last.get("content").and_then(Value::as_str).unwrap_or("");
+                let merged = if prev.is_empty() { joined } else { format!("{prev}\n\n{joined}") };
+                last.insert("content".into(), json!(merged));
+            }
+        }
+        out.append(&mut results);
+    } else {
+        out.append(&mut results);
+        if !parts.is_empty() || !had_results {
+            let content = if parts.iter().all(|p| p["type"] == "text") {
+                json!(parts.iter().map(|p| p["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n\n"))
+            } else {
+                Value::Array(parts)
+            };
+            out.push(json!({"role": "user", "content": content}));
+        }
     }
     Ok(())
 }
@@ -973,6 +1000,44 @@ mod tests {
             assert!(turn2.starts_with(&first), "{encoding:?}\nturn 1 + output:\n{first:?}\nturn 2:\n{turn2:?}");
             // as sent, the prompt leaves the previous turn's inside the model's output
             assert!(!prompt(&cfg, &chat(req(&messages))).starts_with(&first));
+        }
+    }
+
+    /// Claude Code appends <system-reminder> text blocks in the same user message as tool_result.
+    /// Merging those reminders onto the last tool result keeps the turn as a tool turn so 1017/1214
+    /// encoding preserves interleaved reasoning_content and KV prefix continuity, while real user
+    /// text still starts a new role=user turn (covered by `content_blocks`).
+    #[test]
+    fn system_reminder_with_tool_result_preserves_interleaved_thinking() {
+        for encoding in [Encoding::V41_1017, Encoding::V41_1214] {
+            let cfg = ServerConfig { encoding, ..cfg() };
+            let req_body = json!({
+                "model": "m",
+                "max_tokens": 128,
+                "thinking": {"type": "enabled", "budget_tokens": 64},
+                "tools": [{"name": "ls", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "list files"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "I should call ls first."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.py\nb.py"},
+                        {"type": "text", "text": "<system-reminder>Keep going.</system-reminder>"}
+                    ]}
+                ]
+            });
+            let oai = chat(req_body);
+            let msgs = oai["messages"].as_array().unwrap();
+            assert_eq!(msgs.last().unwrap()["role"], "tool");
+            let tool_text = msgs.last().unwrap()["content"].as_str().unwrap();
+            assert!(tool_text.contains("a.py\nb.py") && tool_text.contains("<system-reminder>Keep going.</system-reminder>"));
+            let rendered = prompt(&cfg, &oai);
+            assert!(
+                rendered.contains("I should call ls first."),
+                "{encoding:?}: interleaved reasoning_content was dropped:\n{rendered}"
+            );
         }
     }
 
