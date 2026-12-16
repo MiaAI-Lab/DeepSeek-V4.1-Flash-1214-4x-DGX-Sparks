@@ -158,6 +158,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `VISION_CACHE_MB` | `1024` | Host-RAM cache of encoded image rows by image sha256, so a repeated image skips the ViT (`0` to disable) |
 | `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
+| `LOW_POWER_WAITS` | `0` | `1`: the engine's three busy host threads (step wait, ring proxy, Engram reader) wait in WFET between polls instead of spinning: same tokens, about 3 fewer busy cores per rank and a cooler CPU cluster under load ([Low-power waits](ds41f-4xgx10-switchless/README.md#low-power-waits)) |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
 

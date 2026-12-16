@@ -345,6 +345,58 @@ the speculative batches whose last request pauses "to go on alone" and the copy 
 the decode speed. For the copy-draft hang alone, `--setenv DSGB10_COPY=0` is the narrower workaround:
 it turns off only the copy steps and keeps the speculative drafts and their decode speed.
 
+## Low-power waits
+
+Under load, three host threads on every rank spin at 100 % of a core while the GPU does the work: the step wait
+(`Model::Impl::wait` polls the step's sample word), the ring proxy between collectives (`Ring::Impl::proxy_loop`; its
+idle tier only acts after milliseconds without traffic) and the Engram reader (`Store::Impl::run`, which spins up to 1 s
+after its last work, so under traffic it never sleeps). On a GB10 that is three of the CPU cluster's cores at full
+clock on every box, for as long as anything decodes.
+
+`LOW_POWER_WAITS=1` (in `../scripts/local.sh`; off by default) makes all three wait between empty polls instead:
+
+| Switch (`--setenv`) | What waits |
+|---|---|
+| `DSGB10_CUDA_YIELD=1` | the CUDA driver's own waits on the GPU (`cudaDeviceScheduleYield`, set before the context exists) |
+| `DSGB10_WAIT_YIELD=1` | the step wait, between polls of the sample word |
+| `DSGB10_ENGRAM_YIELD=1` | the Engram reader, inside its spin window |
+| `DSGB10_PROXY_YIELD_US=20` | the ring proxy, once 20 µs have passed without work (within a burst of collectives it still spins) |
+| `DSGB10_YIELD_WFE_NS=2000` | every `sched_yield()` of the process is a WFET wait (wait for event, with a deadline) of at most 2 µs |
+
+The waits go through `sched_yield()`, which `engine/server/main.cpp` defines and exports from the executable, so the
+CUDA driver library's calls land there too. With `DSGB10_YIELD_WFE_NS` set and FEAT_WFxT present (the GB10's cores have
+it), a call waits in WFET: the core is clock-gated until the deadline or an event, and every 256th call is still the real
+system call. Unset, `0`, or a CPU without WFxT: the plain system call. `DSGB10_YIELD_WFE_CONF=FILE` is an optional live
+knob (the first integer in the file replaces the nanoseconds, re-read about once a second). With every switch unset the
+engine is the stock one. The waits change when a thread looks again, never what it computes.
+
+Each rank's log says what it got:
+
+```
+rank 0: low-power waits: CUDA yields while it waits on the GPU, sched_yield waits in WFET (2000 ns), proxy yield after 20 us idle, step wait yields, Engram spin yields
+rank 0: low-power waits: CUDA context schedule yield (flags 0xa)
+```
+
+`top` still shows the waiting threads at 100 % (a thread in WFET counts as running); judge by the cores' cycles
+(`sudo perf stat -e cycles --per-thread -p $(pgrep -x dsgb10_rank) -- sleep 10`) or by temperature.
+
+Measured on four DGX Sparks in the switchless ring (December 2026, v1.3), the same build with the switches off and on,
+16 requests decoding for 8 minutes (fixed prompts, temperature 0, thinking off, 1,500-token replies):
+
+| | Off (stock) | On |
+|---|---|---|
+| Engine CPU per rank (PMU cycles) | 11.1–11.5 GHz, 3.7–3.8 busy cores | 1.0–1.2 GHz, 0.3–0.4 busy cores |
+| Hottest board sensor, mean over the run, ranks 0 / 1 / 2 / 3 | 90.5 / 70.7 / 90.6 / 89.1 °C | 70.8 / 69.0 / 78.2 / 79.1 °C |
+| Decode, all 16 | 241.7 tok/s | 278.3 tok/s |
+| Per request (median) | 15.7 tok/s | 19.8 tok/s |
+
+GPU clocks and power were the same in both runs; it is one off/on pair, so read the speed as "no slower". During six
+minutes of back-to-back 100K-token prompt reads the engine's CPU went from 2.9–3.8 to 0.4–0.5 busy cores a rank. With
+the switches on, `tools/validate/validate.py` passes (`concurrent == solo` 8 of 8), `tools/validate/smoothness.py` reads
+as without them (steady C=4 gap p95 37.5 ms, max 122 ms; during prefills max 218 ms, 20K TTFT 7.8 s), copy-draft
+repeats run at the same speed, and a 20-minute soak (20 clients on the 16 lanes: growing agent conversations, forks of
+them, cancelled streams, 20–200K cold reads; 310 requests) had no failure and no stall.
+
 ## Status
 
 The rows are in the order the work was done, and each gives its figures as they were measured then, so
