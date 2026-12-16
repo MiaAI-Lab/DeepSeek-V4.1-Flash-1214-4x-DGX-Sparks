@@ -319,7 +319,8 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
 // row's top-k0), taken in the row's own rank order among its top-kp by the biased key; slots not filled that way
 // keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
 __device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
-                                               const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
+                                               const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out,
+                                               float renorm_alpha = 1.f) {
   constexpr int kPer = 16, kMaxP = 16;
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
@@ -370,7 +371,13 @@ __device__ __forceinline__ void router_row_oea(const float* logits, const float*
   }
   for (int k = k0; k < kp && n < kTopK; ++k)
     if (!(used >> k & 1u)) cid[n] = ids[k], cs[n] = scs[k], ++n;
-  const float sum = (((cs[0] + cs[4]) + cs[2]) + ((cs[1] + cs[5]) + cs[3])) + 1e-20f;
+  float sum = (((cs[0] + cs[4]) + cs[2]) + ((cs[1] + cs[5]) + cs[3])) + 1e-20f;
+  if (renorm_alpha < 1.f) {
+    // DSGB10_FQ_RENORM=A < 1 (default 1.0): preserve original top-6 denominator instead of
+    // renormalising re-routed experts up to 1.0 (A=0 keeps original weights; CED-MoE / fast-quality).
+    const float nat = (((scs[0] + scs[4]) + scs[2]) + ((scs[1] + scs[5]) + scs[3])) + 1e-20f;
+    sum = renorm_alpha <= 0.f ? nat : expf(renorm_alpha * logf(sum) + (1.f - renorm_alpha) * logf(nat));
+  }
   id_out = 0, w_out = 0.f;
 #pragma unroll
   for (int k = 0; k < kTopK; ++k)

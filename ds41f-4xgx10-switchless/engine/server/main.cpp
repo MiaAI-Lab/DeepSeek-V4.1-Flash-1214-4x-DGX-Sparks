@@ -546,7 +546,7 @@ uint64_t run_id(const Args& a) {
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
   h = keepfile::fnv(o, sizeof o, h);
   // Include computation-changing environment settings so switching OEA or exactness invalidates kept KV state.
-  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
+  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_FQ_RENORM", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
                         "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
     const char* v = std::getenv(k);
     const char tag = v ? 1 : 0;

@@ -55,6 +55,7 @@ struct Params {
   int* ctr;
   // night T3 (EXPERIMENT): batch-aware re-routing (common.cuh router_row_oea) for calls of at least oea_min rows
   int oea_k0 = 0, oea_kp = 0, oea_min = 1 << 30;
+  float fq_alpha = 1.f;
   // exact: the step's row -> session table and row count (device memory, read when the kernel runs); given, the
   // re-routing applies only to a call whose rows are of two or more sessions (rows [oea_row0, ..) of the step)
   const int* oea_sess = nullptr;
@@ -105,7 +106,7 @@ __device__ void build_union(Union<RB, FusedRouter>& U, const Params& a, int M) {
       for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
         int id;
         float w;
-        if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w);
+        if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w, a.fq_alpha);
         else router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
         if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
       }
@@ -2594,6 +2595,8 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
     return v;
   }();
   p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
+  static const float fq_alpha = getenv("DSGB10_FQ_RENORM") ? (float)atof(getenv("DSGB10_FQ_RENORM")) : 1.f;
+  p.fq_alpha = fq_alpha;
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
   run_moe(p, cfg, st);
 }
