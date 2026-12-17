@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.5</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><a href="CHANGELOG.md"><strong>v1.5.1</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
@@ -160,6 +160,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
+| `MAX_TOKENS` | `262144` | Default and cap for per-request `max_tokens` (`--max-tokens`; prevents `dsfront`'s 32,768 default from silently truncating long thinking replies) |
 | `SESSION_MARGIN_GIB` | Unset (12 GiB with Vision, 4 GiB without) | Host/device memory headroom reserved outside the session store. Increasing this margin provides additional headroom for Vision but reduces in-memory session capacity. |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
@@ -167,7 +168,13 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
 | `VISION_CACHE_MB` | `1024` | Host-RAM cache of encoded image rows by image sha256, so a repeated image skips the ViT (`0` to disable) |
 | `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
+| `VISION_HOST`, `VISION_BIND` | empty | Run the vision encoder on another box: an SSH target (e.g. a worker) and a private IPv4 address of that box to listen on (its fabric address). Frees the encoder's memory on rank 0 ([docs/vision.md](ds41f-4xgx10-switchless/docs/vision.md#encoder-on-another-box)) |
+| `VISION_REMOTE_PYTHON`, `VISION_REMOTE_DIR` | `VISION_PYTHON`, `dsgb10/vision` | With `VISION_HOST`: the Python on that box, and its staging directory (relative to home) |
+| `MEMORY_GUARD` | `1` | `0` turns off `dsfront`'s `MemAvailable` admission guard on rank 0 |
+| `MEMORY_GUARD_{WARN,PROTECT,DRAIN,CRITICAL}_MIB` | `4096`, `3072`, `2048`, `1536` | Guard levels; below `PROTECT` image/video requests get 503, below `DRAIN` all new requests do. Must be in order |
+| `MEMORY_GUARD_HYSTERESIS_MIB`, `MEMORY_GUARD_RECOVER_S` | `512`, `10` | A level is left only above its threshold plus the hysteresis, held for the recover time |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
+| `NON_BOS_GUARD` | `0` | `1` (opt-in, `DSGB10_NON_BOS_GUARD=1`): masks the 22 BOS-spine MoE experts (19 layers in `L15..L37`, `0.143%` of routed experts) for non-BOS tokens while keeping `pos == 0` untouched to prevent short-prompt/low-entropy stutter & collapse on `DeepSeek-V4.1-Flash-1214` (from [`sglang#58929`](https://github.com/sgl-project/sglang/pull/58929)) |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
 

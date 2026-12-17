@@ -2,6 +2,14 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.5.1 (2026-12-17)
+
+- **Raised default `MAX_TOKENS` to `262144`:** Exposed `MAX_TOKENS` in `scripts/config.sh` (passed as `--max-tokens` to `dsfront`) so long thinking replies are no longer silently clamped to `dsfront`'s built-in `32768` cap.
+- **Opt-in non-BOS MoE router guard (`NON_BOS_GUARD=1` / `DSGB10_NON_BOS_GUARD=1`, off by default):** Precomputes masked `gate_bias_non_bos` (and `gate_bias_vl_non_bos`) at load time on the 19 guarded layers (`L15, L16, L18, L20–L31, L33–L35, L37`; 22 experts total, `-10000.0` bias penalty, `L36 E370` excluded) to prevent short-prompt and low-entropy output stutter/collapse on `DeepSeek-V4.1-Flash-1214` while keeping `pos == 0` (BOS) bitwise untouched across prefill and decode/verify CUDA graphs. Hashed into `run_id()` only when enabled so existing kept KV caches remain valid when off. Based on [`sgl-project/sglang#58929`](https://github.com/sgl-project/sglang/pull/58929) by `@yudian0504`.
+- **Vision encoder on another box (`VISION_HOST`):** `VISION_HOST` + `VISION_BIND` (+ `VISION_REMOTE_PYTHON`, `VISION_REMOTE_DIR`) run the vision/video side-encoder on a worker instead of rank 0, freeing its ~1 GiB GPU memory, image cache and RSS on the box `dsfront`'s memory guard measures. `start.sh` validates the bind address (private IPv4 that belongs to the host) and the remote Python, stages a vision-only checkpoint copy with the new dependency-free [`tools/vision/stage_vision_weights.py`](ds41f-4xgx10-switchless/tools/vision/stage_vision_weights.py) (copied once, re-copied only when the checkpoint changes), and passes `--vision-addr` to `dsfront`; `stop.sh` and `status.sh` follow the remote encoder. Default (empty) keeps today's behaviour.
+- **Configurable memory guard:** `DSGB10_MEMORY_GUARD_{WARN,PROTECT,DRAIN,CRITICAL,HYSTERESIS}_MIB` and `DSGB10_MEMORY_GUARD_RECOVER_S` (set through `MEMORY_GUARD_*` in `scripts/local.sh`) override the 4096/3072/2048/1536/512 MiB and 10 s defaults. Values are validated as a set (critical < drain < protect < warn); a bad value keeps all defaults and is logged. `dsfront` logs the effective thresholds at start. `MEMORY_GUARD=0` maps to the existing `DSGB10_MEMORY_GUARD=0`.
+- `VISION_CACHE_MB` is now kept from the environment like the other `VISION_*` settings when `scripts/local.sh` is loaded.
+
 ## v1.5 (2026-12-17)
 
 - **0-ULP cold prefill acceleration to `15.0K` raw tok/s (`+54.0%`, `797f024`..`11b4147`, `4461ecf`):**

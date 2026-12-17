@@ -982,11 +982,16 @@ void Model::Impl::ffn_p(int L, int M) {
       dsk::gemm_bf16_p(p.y + (size_t)off * kDim, Qh, w.gate, kExperts, kDim, p.gl + (size_t)off * kExperts, st);
       int* ridx_h = p.ridx + (size_t)h * Mh * kTopK;
       float* rwts_h = p.rwts + (size_t)h * Mh * kTopK;
-      dsk::router_topk(p.gl + (size_t)off * kExperts, w.gate_bias, Qh, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
+      const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+      const float* gb_vl = w.gate_bias_vl_non_bos ? w.gate_bias_vl_non_bos : w.gate_bias_vl;
+      dsk::router_topk(p.gl + (size_t)off * kExperts, gb, Qh, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
                        rwts_h + (size_t)rank * Qh * kTopK, kRouteScale, st);
-      if (!img_span.empty() && w.gate_bias_vl)
+      if (w.gate_bias_non_bos && p.a_cur + r0 + off == 0 && Qh > 0)
+        dsk::router_topk(p.gl + (size_t)off * kExperts, w.gate_bias, 1, kExperts, ridx_h + (size_t)rank * Qh * kTopK,
+                         rwts_h + (size_t)rank * Qh * kTopK, kRouteScale, st);
+      if (!img_span.empty() && gb_vl)
         img_runs(p.a_cur + r0 + off, Qh, [&](size_t, int i0, int i1) {
-          dsk::router_topk(p.gl + (size_t)(off + i0) * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
+          dsk::router_topk(p.gl + (size_t)(off + i0) * kExperts, gb_vl, i1 - i0, kExperts,
                            ridx_h + (size_t)(rank * Qh + i0) * kTopK, rwts_h + (size_t)(rank * Qh + i0) * kTopK,
                            kRouteScale, st);
         });
@@ -1099,11 +1104,16 @@ void Model::Impl::ffn_p(int L, int M) {
   comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
-    dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
+    const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+    const float* gb_vl = w.gate_bias_vl_non_bos ? w.gate_bias_vl_non_bos : w.gate_bias_vl;
+    dsk::router_topk(p.gl, gb, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
                      kRouteScale, st);
-    if (!img_span.empty() && w.gate_bias_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
+    if (w.gate_bias_non_bos && p.a_cur + r0 == 0)
+      dsk::router_topk(p.gl, w.gate_bias, 1, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
+                       kRouteScale, st);
+    if (!img_span.empty() && gb_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
       img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
-        dsk::router_topk(p.gl + (size_t)i0 * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
+        dsk::router_topk(p.gl + (size_t)i0 * kExperts, gb_vl, i1 - i0, kExperts,
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }

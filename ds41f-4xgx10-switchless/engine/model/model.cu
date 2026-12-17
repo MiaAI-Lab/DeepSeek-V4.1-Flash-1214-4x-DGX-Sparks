@@ -488,6 +488,53 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       if (const dsw::DeviceTensor* vl = wf.find(p + "ffn.gate.bias_vl"))  // vision (prefill of image spans only)
         if (vl->dtype == DType::F32 && vl->ndim == 1 && vl->shape[0] == kExperts)
           w.gate_bias_vl = reinterpret_cast<const float*>(vl->data);
+      // DSGB10_NON_BOS_GUARD=1 (opt-in; sgl-project/sglang#58929): mask the 22 BOS-spine massive-activation experts
+      // across 19 layers (L15..L37, L36 E370 excluded) with -10000 for non-BOS tokens while keeping pos == 0 (BOS)
+      // bitwise untouched. Strictly scoped to DeepSeek-V4.1-Flash-1214 (40 layers, 384 experts).
+      static const bool non_bos_guard =
+          std::getenv("DSGB10_NON_BOS_GUARD") && std::atoi(std::getenv("DSGB10_NON_BOS_GUARD")) != 0;
+      if (non_bos_guard && kLayers == 40 && kExperts == 384) {
+        auto mask_for = [](int layer) -> std::vector<int> {
+          switch (layer) {
+            case 15: return {355};
+            case 16: return {3};
+            case 18: return {147};
+            case 20: return {180};
+            case 21: return {320};
+            case 22: return {121};
+            case 23: return {268};
+            case 24: return {339};
+            case 25: return {244};
+            case 26: return {170};
+            case 27: return {223};
+            case 28: return {7};
+            case 29: return {18, 243};
+            case 30: return {50};
+            case 31: return {370};
+            case 33: return {332};
+            case 34: return {344};
+            case 35: return {282, 316, 364};
+            case 37: return {290};
+            default: return {};
+          }
+        };
+        const auto exps = mask_for(L);
+        if (exps.size() > 0) {
+          auto make_masked = [&](const float* src) {
+            std::vector<float> host(kExperts);
+            CUDA_CHECK(cudaMemcpy(host.data(), src, (size_t)kExperts * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int e : exps) host[e] = -10000.0f;
+            float* dst = dalloc<float>(kExperts);
+            CUDA_CHECK(cudaMemcpy(dst, host.data(), (size_t)kExperts * sizeof(float), cudaMemcpyHostToDevice));
+            return dst;
+          };
+          w.gate_bias_non_bos = make_masked(w.gate_bias);
+          if (w.gate_bias_vl) w.gate_bias_vl_non_bos = make_masked(w.gate_bias_vl);
+          if (L == 15 && rank == 0)
+            std::fprintf(stderr,
+                         "router: DSGB10_NON_BOS_GUARD=1: masking 22 BOS-spine experts across 19 layers for non-BOS tokens\n");
+        }
+      }
     }
     {
       dsk::MoeWeights& m = w.moe;
@@ -989,6 +1036,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   if (!wide && !use_ext_route && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi)
     k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // WOA
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
+  const float* gb = w.gate_bias_non_bos ? w.gate_bias_non_bos : w.gate_bias;
+  const float* gb_bos = w.gate_bias_non_bos ? w.gate_bias : nullptr;
+  const int32_t* gb_pos = w.gate_bias_non_bos ? in_d->pos : nullptr;
   if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
     static const std::pair<int, int> oea = [] {  // the wide step's re-routing (lossy), as the plain wide body below
       int k0 = 0, kp = 0, mr = 0;
@@ -997,10 +1047,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       return std::make_pair(k0, kp);
     }();
     if (oea.first > 0)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows);
+      dsk::router_topk_oea(gl, gb, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
+                           &in_d->rows, gb_bos, gb_pos);
     else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+      dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, true, gb_bos, gb_pos);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
@@ -1008,9 +1058,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       const int m = std::min(kDecodeRows, R - r0);
       dsk::MoeCfg mc{};
       mc.down = m == 1 ? 2 : 4;
-      dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, w.gate_bias, kExperts,
+      dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
-                      rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0);
+                      rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, gb_bos, gb_pos ? gb_pos + r0 : nullptr);
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1022,10 +1072,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       return std::make_pair(k0, kp);
     }();
     if (oea.first > 0)
-      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows);
+      dsk::router_topk_oea(gl, gb, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
+                           &in_d->rows, gb_bos, gb_pos);
     else
-      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+      dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, true, gb_bos, gb_pos);
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
@@ -1047,14 +1097,15 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.compact = use_compact;
       if (use_union && use_compact) {
         mc.route_u = route_u;
-        dsk::router_topk_union(gl, w.gate_bias, R, kExperts, ridx, rwts, route_u, kRouteScale, st, ext_route_pdl != 0);
+        dsk::router_topk_union(gl, gb, R, kExperts, ridx, rwts, route_u, kRouteScale, st, ext_route_pdl != 0, gb_bos,
+                               gb_pos);
       } else {
-        dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, ext_route_pdl != 0);
+        dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, ext_route_pdl != 0, gb_bos, gb_pos);
       }
       dsk::moe(yq, ys, R, ridx, rwts, w.moe, moe_ws, ymoe, mc, st);
     } else {
-      dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
-                      &in_d->rows);
+      dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
+                      &in_d->rows, 0, gb_bos, gb_pos);
     }
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);

@@ -25,14 +25,16 @@ __global__ void __launch_bounds__(1024) k_rmsnorm(const __nv_bfloat16* __restric
 // independent shared-expert weight prefetch (moe_up waits on pdl_wait() before reading idx/wts).
 template <bool PDL>
 __global__ void k_router_topk(const float* __restrict__ logits, const float* __restrict__ bias, int E, int M,
-                              int* __restrict__ idx, float* __restrict__ wts, float route_scale) {
+                              int* __restrict__ idx, float* __restrict__ wts, float route_scale,
+                              const float* __restrict__ bias_bos, const int32_t* __restrict__ pos) {
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
   pdl_launch_dependents();
   if constexpr (PDL) pdl_wait();
   if (warp >= M) return;
+  const float* b = (bias_bos && pos && pos[warp] == 0) ? bias_bos : bias;
   int id;
   float wv;
-  router_row(logits + (size_t)warp * E, bias, E, route_scale, id, wv);
+  router_row(logits + (size_t)warp * E, b, E, route_scale, id, wv);
   if (lane < kTopK) idx[warp * kTopK + lane] = id, wts[warp * kTopK + lane] = wv;
 }
 
@@ -41,7 +43,8 @@ __global__ void k_router_topk(const float* __restrict__ logits, const float* __r
 __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restrict__ logits, const float* __restrict__ bias,
                                                           int E, int M, int* __restrict__ idx, float* __restrict__ wts,
                                                           float route_scale, int k0, int kp, const int* sess,
-                                                          const int* rows) {
+                                                          const int* rows, const float* __restrict__ bias_bos,
+                                                          const int32_t* __restrict__ pos) {
   __shared__ uint32_t cmask[16];
   const int tid = threadIdx.x, lane = tid & 31;
   pdl_launch_dependents();
@@ -50,17 +53,19 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
   const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
   __syncthreads();
   for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
+    const float* b = (bias_bos && pos && pos[r] == 0) ? bias_bos : bias;
     int id;
     float w;
-    router_row(logits + (size_t)r * E, bias, E, route_scale, id, w);
+    router_row(logits + (size_t)r * E, b, E, route_scale, id, w);
     if (lane < k0) atomicOr(&cmask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
   for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
+    const float* b = (bias_bos && pos && pos[r] == 0) ? bias_bos : bias;
     int id;
     float w;
-    if (multi) router_row_oea(logits + (size_t)r * E, bias, E, route_scale, cmask, k0, kp, id, w);
-    else router_row(logits + (size_t)r * E, bias, E, route_scale, id, w);  // exact: one session's rows: router_topk's
+    if (multi) router_row_oea(logits + (size_t)r * E, b, E, route_scale, cmask, k0, kp, id, w);
+    else router_row(logits + (size_t)r * E, b, E, route_scale, id, w);  // exact: one session's rows: router_topk's
     if (lane < kTopK) idx[r * kTopK + lane] = id, wts[r * kTopK + lane] = w;
   }
 }
@@ -71,14 +76,17 @@ template <bool PDL>
 __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restrict__ logits,
                                                            const float* __restrict__ bias, int E, int M,
                                                            int* __restrict__ idx, float* __restrict__ wts,
-                                                           RouteUnion* __restrict__ u, float route_scale) {
+                                                           RouteUnion* __restrict__ u, float route_scale,
+                                                           const float* __restrict__ bias_bos,
+                                                           const int32_t* __restrict__ pos) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   pdl_launch_dependents();
   if constexpr (PDL) pdl_wait();
   if (M == 1) {
+    const float* b = (bias_bos && pos && pos[0] == 0) ? bias_bos : bias;
     int id;
     float wv;
-    router_row(logits, bias, E, route_scale, id, wv);
+    router_row(logits, b, E, route_scale, id, wv);
     if (lane < kTopK) idx[lane] = id, wts[lane] = wv;
     int ord = 0;
 #pragma unroll
@@ -109,7 +117,8 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
   int id = 0;
   float wv = 0.f;
   if (warp < M) {
-    router_row(logits + (size_t)warp * E, bias, E, route_scale, id, wv);
+    const float* b = (bias_bos && pos && pos[warp] == 0) ? bias_bos : bias;
+    router_row(logits + (size_t)warp * E, b, E, route_scale, id, wv);
     if (lane < kTopK) {
       idx[warp * kTopK + lane] = id;
       wts[warp * kTopK + lane] = wv;
@@ -151,9 +160,11 @@ __global__ void __launch_bounds__(512) k_router_topk_union(const float* __restri
 }  // namespace
 
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
-                     int kp, cudaStream_t st, const int* sess, const int* rows) {
+                     int kp, cudaStream_t st, const int* sess, const int* rows, const float* bias_bos,
+                     const int32_t* pos) {
   if (E > 512 || k0 < 1 || k0 >= kTopK || kp < kTopK || kp > 16) die("router_topk_oea: E=%d k0=%d kp=%d", E, k0, kp);
-  launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp, sess, rows);
+  launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp, sess,
+             rows, bias_bos, pos);
 }
 
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
@@ -163,22 +174,26 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
 }
 
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                 cudaStream_t st, bool pdl) {
+                 cudaStream_t st, bool pdl, const float* bias_bos, const int32_t* pos) {
   if (E > 512) die("router_topk: E=%d", E);
   if (pdl)
-    launch_pdl(k_router_topk<true>, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale);
+    launch_pdl(k_router_topk<true>, dim3((M + 3) / 4), dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale,
+               bias_bos, pos);
   else
-    launch_pdl(k_router_topk<false>, dim3((M + 3) / 4), dim3(128), 0, st, false, logits, bias, E, M, idx, wts, route_scale);
+    launch_pdl(k_router_topk<false>, dim3((M + 3) / 4), dim3(128), 0, st, false, logits, bias, E, M, idx, wts, route_scale,
+               bias_bos, pos);
 }
 
 void router_topk_union(const float* logits, const float* bias, int M, int E, int* idx, float* wts, RouteUnion* u,
-                       float route_scale, cudaStream_t st, bool pdl) {
+                       float route_scale, cudaStream_t st, bool pdl, const float* bias_bos, const int32_t* pos) {
   if (E > 512 || M < 1 || M > kMaxRows) die("router_topk_union: M=%d E=%d", M, E);
   const int threads = 32 * M;
   if (pdl)
-    launch_pdl(k_router_topk_union<true>, dim3(1), dim3(threads), 0, st, true, logits, bias, E, M, idx, wts, u, route_scale);
+    launch_pdl(k_router_topk_union<true>, dim3(1), dim3(threads), 0, st, true, logits, bias, E, M, idx, wts, u, route_scale,
+               bias_bos, pos);
   else
-    launch_pdl(k_router_topk_union<false>, dim3(1), dim3(threads), 0, st, false, logits, bias, E, M, idx, wts, u, route_scale);
+    launch_pdl(k_router_topk_union<false>, dim3(1), dim3(threads), 0, st, false, logits, bias, E, M, idx, wts, u,
+               route_scale, bias_bos, pos);
 }
 
 }  // namespace dsk

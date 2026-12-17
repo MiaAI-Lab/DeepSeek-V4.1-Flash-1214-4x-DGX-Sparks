@@ -15,9 +15,12 @@ load_config() {
   local saved_vars=(
     WORKER WORKER2 WORKER3 FABRIC_MODE NEXT_DEV0 NEXT_DEV1 PREV_DEV0 PREV_DEV1 GID_INDEX
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
-    PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
+    PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX MAX_TOKENS SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
     TABLE_SESSIONS TABLE_TOKENS SESSION_MARGIN_GIB VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_MAX_ROWS_IN_FLIGHT VISION_PYTHON
-    OEA END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
+    VISION_CACHE_MB VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
+    MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
+    MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
+    OEA NON_BOS_GUARD END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
   local -A exported=()
@@ -286,8 +289,100 @@ detect_vision_python() {
   fail E_DEPS "VISION=1 requires a Python with CUDA PyTorch, Pillow, safetensors, and PyAV (set VISION_PYTHON=/path/to/python or VISION=0)."
 }
 
+# The address dsfront reaches the vision side-encoder at: loopback on rank 0, or VISION_BIND on VISION_HOST.
+vision_addr() {
+  if [[ -n "$VISION_HOST" ]]; then
+    printf '%s:%s\n' "$VISION_BIND" "$VISION_PORT"
+  else
+    printf '127.0.0.1:%s\n' "$VISION_PORT"
+  fi
+}
+
+vision_ssh() {
+  ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$VISION_HOST" "$@"
+}
+
+# VISION_HOST runs the encoder on another box. Its wire protocol has no authentication, so it listens only
+# on VISION_BIND, which must be a private IPv4 address of that host (its fabric address), never 0.0.0.0.
+check_vision_host() {
+  [[ "$VISION" == 1 && -n "$VISION_HOST" ]] || return 0
+  [[ "${VISION_HOST_CHECKED:-}" == 1 ]] && return 0
+  [[ -n "$VISION_BIND" ]] \
+    || fail E_CONFIG "VISION_HOST=$VISION_HOST needs VISION_BIND: a private IPv4 address of that host for the encoder to listen on (its fabric address)."
+  [[ "$VISION_BIND" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && is_private_ipv4 "$VISION_BIND" \
+    || fail E_CONFIG "VISION_BIND=$VISION_BIND must be a private IPv4 address (10/8, 172.16/12, 192.168/16, 100.64/10)."
+  [[ "$VISION_REMOTE_DIR" != /* && "$VISION_REMOTE_DIR" != *..* && -n "$VISION_REMOTE_DIR" && "$VISION_REMOTE_DIR" != *"'"* ]] \
+    || fail E_CONFIG "VISION_REMOTE_DIR=$VISION_REMOTE_DIR must be a path relative to the home directory on $VISION_HOST (without single quotes)."
+  if [[ -z "$VISION_REMOTE_PYTHON" ]]; then
+    [[ "$VISION_PYTHON" != auto ]] \
+      || fail E_CONFIG "VISION_HOST=$VISION_HOST needs VISION_REMOTE_PYTHON (or an explicit VISION_PYTHON path that is valid on that host)."
+    VISION_REMOTE_PYTHON="$VISION_PYTHON"
+  fi
+  [[ "$VISION_REMOTE_PYTHON" != *"'"* ]] \
+    || fail E_CONFIG "VISION_REMOTE_PYTHON must not contain single quotes."
+  vision_ssh "ip -4 -o addr show | grep -qF 'inet $VISION_BIND/'" \
+    || fail E_CONFIG "VISION_BIND=$VISION_BIND is not an address of $VISION_HOST."
+  vision_ssh "'$VISION_REMOTE_PYTHON' -c 'import torch, PIL, safetensors, av; assert torch.cuda.is_available()'" \
+    || fail E_DEPS "VISION_REMOTE_PYTHON=$VISION_REMOTE_PYTHON on $VISION_HOST lacks CUDA PyTorch, Pillow, safetensors or PyAV."
+  VISION_HOST_CHECKED=1
+}
+
+# Copy the encoder's code and a vision-only copy of the checkpoint (tools/vision/stage_vision_weights.py)
+# to VISION_HOST; the weights go only when their STAMP changed.
+stage_remote_vision() {
+  local vpy="$1"
+  local stage="$HOME/dsgb10/service/vision-stage"
+  local tools="$ENGINE_DIR/tools/vision"
+  "$vpy" "$tools/stage_vision_weights.py" --model "$CHECKPOINT_DIR" --out "$stage/model" \
+    || fail E_VISION "Could not stage the vision weights from $CHECKPOINT_DIR."
+  vision_ssh "mkdir -p '$VISION_REMOTE_DIR/code' '$VISION_REMOTE_DIR/run' '$VISION_REMOTE_DIR/logs'"
+  scp -q -o BatchMode=yes "$tools/vision_encoder.py" "$tools/jpeg_recovery.py" "$tools/video_frames.py" \
+    "$VISION_HOST:$VISION_REMOTE_DIR/code/" || fail E_VISION "Could not copy the vision encoder to $VISION_HOST."
+  local want got
+  want=$(cat "$stage/model/STAMP")
+  got=$(vision_ssh "cat '$VISION_REMOTE_DIR/model/STAMP' 2>/dev/null" || true)
+  if [[ "$got" != "$want" ]]; then
+    log "Copying the vision-only weights to $VISION_HOST:$VISION_REMOTE_DIR/model ..."
+    vision_ssh "rm -rf '$VISION_REMOTE_DIR/model.tmp'"
+    scp -q -r -o BatchMode=yes "$stage/model" "$VISION_HOST:$VISION_REMOTE_DIR/model.tmp" \
+      || fail E_VISION "Could not copy the vision weights to $VISION_HOST."
+    vision_ssh "rm -rf '$VISION_REMOTE_DIR/model' && mv '$VISION_REMOTE_DIR/model.tmp' '$VISION_REMOTE_DIR/model'"
+  fi
+}
+
+start_remote_vision_encoder() {
+  check_vision_host
+  # stage_vision_weights.py is pure stdlib Python; no PyTorch venv is required on rank 0.
+  stage_remote_vision python3
+  stop_vision_encoder || true
+  local d="$VISION_REMOTE_DIR"
+  log "Starting vision/video side-encoder on $VISION_HOST at $(vision_addr) (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
+  vision_ssh "cd ~ && setsid nohup '$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
+    --host '$VISION_BIND' --port '$VISION_PORT' --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
+    --cache-mb '$VISION_CACHE_MB' > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
+    || fail E_VISION "Could not start the vision encoder on $VISION_HOST."
+  local i
+  for ((i = 0; i < 90; i++)); do
+    vision_ssh "kill -0 \$(cat '$d/run/vision.pid') 2>/dev/null" || {
+      vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
+      fail E_VISION "Vision encoder on $VISION_HOST exited early (see $VISION_HOST:$d/logs/vision.log)."
+    }
+    if python3 -c "import socket; s=socket.create_connection(('$VISION_BIND', int('$VISION_PORT')), 1); s.close()" 2>/dev/null; then
+      log "Vision/video encoder ready on $VISION_HOST ($(vision_addr))."
+      return 0
+    fi
+    sleep 1
+  done
+  vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
+  fail E_VISION "Vision encoder on $VISION_HOST did not answer at $(vision_addr) within 90 s from rank 0."
+}
+
 start_vision_encoder() {
   [[ "$VISION" == 1 ]] || return 0
+  if [[ -n "$VISION_HOST" ]]; then
+    start_remote_vision_encoder
+    return
+  fi
   local vpy
   vpy=$(detect_vision_python)
   local vscript="$ENGINE_DIR/tools/vision/vision_encoder.py"
@@ -334,6 +429,13 @@ stop_vision_encoder() {
     kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$pidf"
+  # The remote encoder, when VISION_HOST is set (the local one above may remain from before the move).
+  if [[ -n "$VISION_HOST" ]]; then
+    local d="$VISION_REMOTE_DIR"
+    vision_ssh "p=\$(cat '$d/run/vision.pid' 2>/dev/null); if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then
+      kill -TERM \"\$p\"; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 \"\$p\" 2>/dev/null || break; sleep 0.5; done
+      kill -9 \"\$p\" 2>/dev/null; fi; rm -f '$d/run/vision.pid'" || true
+  fi
 }
 
 check_cluster_preflight() {
@@ -372,6 +474,11 @@ build_service_env() {
   else
     unset DSGB10_OEA || true
   fi
+  if [[ "$NON_BOS_GUARD" == 1 ]]; then
+    eargs+=" --setenv DSGB10_NON_BOS_GUARD=1"
+  else
+    unset DSGB10_NON_BOS_GUARD || true
+  fi
   if [[ "$END_EARLY" == 1 ]]; then
     eargs+=" --setenv DSGB10_END_EARLY=1"
   else
@@ -409,9 +516,9 @@ build_service_env() {
   [[ -z "$ENGINE_EXTRA_ARGS" ]] || eargs+=" $ENGINE_EXTRA_ARGS"
 
   local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"
-  fargs+=" --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
+  fargs+=" --max-tokens $MAX_TOKENS --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
   if [[ "$VISION" == 1 ]]; then
-    fargs+=" --vision-addr 127.0.0.1:$VISION_PORT --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
+    fargs+=" --vision-addr $(vision_addr) --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
   fi
   [[ "$PREDICTION" != 1 ]] || fargs+=" --prediction"
   [[ "$THINKING" != 1 ]] || fargs+=" --thinking"
@@ -426,6 +533,19 @@ build_service_env() {
   export DSGB10_KEY_FILE="$API_KEY_FILE"
   export DSGB10_ENGINE_ARGS="$eargs"
   export DSGB10_FRONT_ARGS="$fargs"
+
+  # dsfront's memory guard (frontend/src/pressure.rs): on/off and, where set, its thresholds.
+  export DSGB10_MEMORY_GUARD="$MEMORY_GUARD"
+  local gv
+  for gv in WARN_MIB PROTECT_MIB DRAIN_MIB CRITICAL_MIB HYSTERESIS_MIB RECOVER_S; do
+    local cv="MEMORY_GUARD_$gv"
+    if [[ -n "${!cv}" ]]; then
+      [[ "${!cv}" =~ ^[0-9]+$ ]] || fail E_CONFIG "$cv=${!cv} must be a whole number."
+      export "DSGB10_MEMORY_GUARD_$gv=${!cv}"
+    else
+      unset "DSGB10_MEMORY_GUARD_$gv" || true
+    fi
+  done
 }
 
 run_smoke_test() {

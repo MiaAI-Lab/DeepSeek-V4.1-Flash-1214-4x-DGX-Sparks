@@ -563,6 +563,11 @@ uint64_t run_id(const Args& a) {
     h = keepfile::fnv(&tag, 1, h);
     if (v) h = keepfile::fnv(v, std::strlen(v), h);
   }
+  // Hash opt-in DSGB10_NON_BOS_GUARD only when enabled so existing kept KV state stays compatible when off.
+  if (const char* v = std::getenv("DSGB10_NON_BOS_GUARD"); v && std::atoi(v) != 0) {
+    static constexpr char k[] = "DSGB10_NON_BOS_GUARD=1";
+    h = keepfile::fnv(k, sizeof k - 1, h);
+  }
   return h;
 }
 

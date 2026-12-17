@@ -147,12 +147,19 @@ impl App {
         let max_sessions = cfg.table_max_sessions.max(1);
         let max_tokens = cfg.table_max_tokens.max(1);
         let pressure_on = std::env::var("DSGB10_MEMORY_GUARD").map(|v| v != "0").unwrap_or(true);
+        let (thresholds, bad) = crate::pressure::PressureThresholds::from_env();
+        if let Some(e) = bad {
+            eprintln!("memory guard: {e}; using the defaults");
+        }
+        if pressure_on {
+            eprintln!("memory guard: {}", thresholds.describe());
+        }
         Arc::new(App {
             cfg,
             tok,
             engine,
             gate,
-            pressure: crate::pressure::PressureMonitor::new(pressure_on),
+            pressure: crate::pressure::PressureMonitor::with_thresholds(pressure_on, thresholds),
             image_rows,
             tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20),
             sessions: Mutex::new(SessionTable::new(max_sessions, max_tokens)),

@@ -13,10 +13,17 @@ load_config
 export FLEET="$FLEET_FILE"
 
 "$SERVICE_SH" status
-if [[ -f "$HOME/dsgb10/service/run/vision.pid" ]] && kill -0 "$(cat "$HOME/dsgb10/service/run/vision.pid")" 2>/dev/null; then
-  echo "vision: running (pid $(cat "$HOME/dsgb10/service/run/vision.pid"), 127.0.0.1:${VISION_PORT}, max_images=${VISION_MAX_IMAGES})"
+if [[ "$VISION" == 1 && -n "$VISION_HOST" ]]; then
+  vpid=$(vision_ssh "p=\$(cat '$VISION_REMOTE_DIR/run/vision.pid' 2>/dev/null) && kill -0 \"\$p\" 2>/dev/null && echo \"\$p\"" 2>/dev/null || true)
+  if [[ -n "$vpid" ]]; then
+    echo "vision: running on $VISION_HOST (pid $vpid, $(vision_addr), max_images=${VISION_MAX_IMAGES})"
+  else
+    echo "vision: NOT running (expected on $VISION_HOST at $(vision_addr))"
+  fi
+elif [[ -f "$HOME/dsgb10/service/run/vision.pid" ]] && kill -0 "$(cat "$HOME/dsgb10/service/run/vision.pid")" 2>/dev/null; then
+  echo "vision: running (pid $(cat "$HOME/dsgb10/service/run/vision.pid"), $(vision_addr), max_images=${VISION_MAX_IMAGES})"
 elif [[ "$VISION" == 1 ]]; then
-  echo "vision: NOT running (expected on 127.0.0.1:${VISION_PORT})"
+  echo "vision: NOT running (expected on $(vision_addr))"
 fi
 echo ""
 echo "=== /metrics (http://127.0.0.1:${PORT}/metrics) ==="
