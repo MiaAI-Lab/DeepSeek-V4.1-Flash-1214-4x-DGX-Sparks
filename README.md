@@ -161,6 +161,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
 | `MAX_TOKENS` | `262144` | Default and cap for per-request `max_tokens` (`--max-tokens`; prevents `dsfront`'s 32,768 default from silently truncating long thinking replies) |
+| `SESSION_MARGIN_GIB` | Unset (12 GiB with Vision, 4 GiB without) | Host/device memory headroom reserved outside the session store. Increasing this margin provides additional headroom for Vision but reduces in-memory session capacity. |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
 | `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |

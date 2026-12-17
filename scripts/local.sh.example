@@ -25,3 +25,4 @@ SLOTS=16
 BIG_SLOTS=16
 # OEA=4,12,9                        # uncomment for opt-in lossy multi-user MoE (+15-16% c16 tok/s)
 # THINKING=1                        # uncomment to enable thinking by default when requests omit it
+# SESSION_MARGIN_GIB=12             # optional override (auto: 12 with VISION=1, 4 with VISION=0)
