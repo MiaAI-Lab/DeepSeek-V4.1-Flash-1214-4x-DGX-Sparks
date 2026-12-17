@@ -86,6 +86,35 @@ Encoder on rank 0's box: 0.95 GiB of GPU memory (bf16 weights + activations), ~0
 device memory at ready 11.15 -> 10.31 GiB; the session store reservation (12 GiB on every rank, the smallest offer
 across ranks) and the slot layout are unchanged. Workers are untouched.
 
+The encoder's host RSS grows with its image cache (`VISION_CACHE_MB`, default 1024): with the cache full,
+expect ~1.4 GiB rather than ~0.4 GiB. Rank 0 also runs `dsfront`, so of the four boxes it has the least
+`MemAvailable`, and that is the number `dsfront`'s memory guard (frontend/src/pressure.rs) admits requests
+by: below 3,072 MiB it refuses image and video requests with 503, below 2,048 MiB every new request.
+
+### Encoder on another box
+
+`VISION_HOST` runs the encoder on another box (usually a worker, whose `MemAvailable` is ~2 GiB higher
+than rank 0's), which frees its GPU memory, cache and RSS on rank 0:
+
+```bash
+# scripts/local.sh
+VISION_HOST=$WORKER3                 # any SSH target the start script can reach
+VISION_BIND=10.0.0.4                 # a private address of that box on the fabric link
+VISION_REMOTE_PYTHON=/home/me/venv/bin/python3   # torch (CUDA), Pillow, safetensors, PyAV on that box
+```
+
+`./start.sh` then checks the address belongs to that box and the Python has what the encoder needs,
+stages a vision-only copy of the checkpoint (`tools/vision/stage_vision_weights.py`: `inference/`, an
+index and one `vision.safetensors` holding the `vision.*`, `aligner.*` and `image_*` tensors, copied
+byte for byte) and copies it there once (again only when the checkpoint changes), starts the encoder
+there listening on `VISION_BIND:VISION_PORT`, and gives `dsfront` that address (`--vision-addr`).
+`./stop.sh` and `./status.sh` follow it.
+
+The encoder's protocol has no authentication, so `VISION_BIND` must be a private IPv4 address (never
+`0.0.0.0`); put it on the fabric link between the boxes, not the LAN. Requests and replies then cross
+the fabric (a full-size image's rows are ~10 MiB). The guard thresholds can also be set per deployment
+with `MEMORY_GUARD_*` (README), for a rank 0 whose steady `MemAvailable` sits near the defaults.
+
 ## Running it
 
 Each chat-completions request accepts up to **100 images across all messages**, including prior
