@@ -52,6 +52,15 @@ if [[ "$DRY_RUN" == 1 ]]; then
   printf '  DSGB10_KEY_FILE   = %s\n' "$DSGB10_KEY_FILE"
   printf '  DSGB10_FRONT_ARGS = %s\n' "$DSGB10_FRONT_ARGS"
   printf '  DSGB10_ENGINE_ARGS= %s\n' "$DSGB10_ENGINE_ARGS"
+  if [[ "$VISION" == 1 ]]; then
+    printf '  VISION            = %s (%s)\n' "$(vision_addr)" "${VISION_HOST:-rank 0}"
+  fi
+  printf '  MEMORY_GUARD      = %s' "$MEMORY_GUARD"
+  for gv in WARN_MIB PROTECT_MIB DRAIN_MIB CRITICAL_MIB HYSTERESIS_MIB RECOVER_S; do
+    cv="DSGB10_MEMORY_GUARD_$gv"
+    [[ -z "${!cv:-}" ]] || printf ' %s=%s' "$gv" "${!cv}"
+  done
+  printf '\n'
   exit 0
 fi
 
@@ -62,6 +71,7 @@ ensure_built
 ensure_weights
 check_cluster_preflight
 ensure_cfmlp
+check_vision_host
 
 # Close lifecycle lock FD 9 before spawning the detached supervisor.
 "$SERVICE_SH" "$ACTION" 9>&-
