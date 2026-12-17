@@ -12,3 +12,4 @@ target_link_libraries(dsgb10_comm_test PUBLIC ibverbs CUDA::cuda_driver pthread)
 add_executable(ring_test tests/ring_test.cu)
 target_link_libraries(ring_test PRIVATE dsgb10_comm_test)
 add_executable(peers_model tests/peers_model.cpp)  # what a rank does about its neighbours' sockets (peers.h), model checked
+add_executable(dmr_ring_model tests/dmr_ring_model.cpp)  # 3-slot multi-CTA Direct-MR producer/consumer ring invariant, model checked

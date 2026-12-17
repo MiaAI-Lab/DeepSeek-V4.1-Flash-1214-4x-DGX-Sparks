@@ -2506,11 +2506,14 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      // Reusing a local send slot requires completion of the previous reads.
+      // Reusing a local send slot requires completion of the previous reads
+      // and visibility of arrivals through s-(kSlots-1) so every peer has
+      // already received s-kSlots before persistent W2 CTAs overwrite send_buf.
       if (g_idx >= comm::kSlots) {
         if (tid == 0) {
           const uint32_t need = (uint32_t)(g_idx - comm::kSlots + 1);
-          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+          const uint64_t need_ready = s_dmr - comm::kSlots + 1;
+          while (ld_acq_gpu_u32(rs_consumed) < need || comm::ld_acquire_gpu(ch.ready) < need_ready) __nanosleep(32u);
         }
         __syncthreads();
       }
@@ -2646,7 +2649,6 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           __syncthreads();
         }
         if (tid == 0) {
-          asm volatile("fence.acq_rel.sys;" ::: "memory");
           // ring.h: before posting s, all arrivals for s-1 must be visible,
           // and all local readers must be done through s-(kSlots-1).
           // Throttle only the publisher, not the next band's matrix multiplies.
@@ -2657,6 +2659,7 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
             const uint32_t need = (uint32_t)(g_idx - comm::kSlots + 2);
             while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
           }
+          asm volatile("fence.acq_rel.sys;" ::: "memory");
           comm::Flag* f = ch.post[comm::slot(s_dmr)];
           comm::st_relaxed_sys_u32(&f->nbytes, (uint32_t)((size_t)4 * rq * N_TILE * 4));
           comm::st_relaxed_sys_u32(&f->op, comm::kOpReduceScatter);
