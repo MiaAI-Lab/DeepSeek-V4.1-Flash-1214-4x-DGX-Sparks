@@ -2506,10 +2506,10 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      // Reusing a local send slot requires completion of the previous reads
-      // and visibility of arrivals through s-(kSlots-1) so every peer has
-      // already received s-kSlots before persistent W2 CTAs overwrite send_buf.
-      if (g_idx >= comm::kSlots) {
+      // Band kSlots - 1 already reuses the preceding collective's send buffer.
+      // Its local reads are done, but a peer may still be waiting for our data.
+      // Seeing band 0 arrive from every peer proves they all received it.
+      if (g_idx >= comm::kSlots - 1) {
         if (tid == 0) {
           const uint32_t need = (uint32_t)(g_idx - comm::kSlots + 1);
           const uint64_t need_ready = s_dmr - comm::kSlots + 1;

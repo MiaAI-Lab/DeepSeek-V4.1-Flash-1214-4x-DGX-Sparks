@@ -13,6 +13,7 @@
 //   1. No local send_buf race (`send_race == 0`): no persistent W2 CTA writes `send_buf[g % 3]`
 //      for g >= 3 before local `sum4_f32(g - 3)` has finished AND every peer has received `g - 3`
 //      from this rank (so this rank's RDMA NIC is done reading `send_buf[(g - 3) % 3]`).
+//      Band 2 also reuses the previous collective's send slot while a peer may still be entering W2.
 //   2. No remote receive-slot / flag overwrite (`recv_overwrite == 0`): no rank delivers band
 //      g >= 3 into peers' `slot(g % 3)` while any peer is still waiting on or reading `g - 3`.
 //   3. Deadlock- and livelock-free convergence (`deadlock == 0`): every reachable state has an
@@ -56,7 +57,7 @@ bool pub_only_can_post(int g, int ready, int consumed) {
 //    overwriting send_buf[g % 3], proving every peer posted g - 2 and therefore already passed
 //    wait_all(g - 3) (received g - 3 from this rank).
 bool stacked_can_write(int g, int ready, int consumed) {
-  if (g < kSlots) return true;
+  if (g < kSlots - 1) return true;
   return consumed >= g - kSlots + 1 && ready >= g - kSlots + 2;
 }
 bool stacked_can_post(int g, int ready, int consumed) {
@@ -128,6 +129,12 @@ CheckResult explore(int R, int N, const Policy& pol, bool stop_on_first_bug) {
       if (me.w_band < N && me.w_band - me.p_band < kSlots) {
         const int g = me.w_band;
         if (pol.can_write_send(g, ready, consumed)) {
+          if (g == kSlots - 1) {
+            // A peer still at entry can be waiting for our preceding all-gather.
+            // That transfer reads the slot this band is about to overwrite.
+            for (int peer = 0; peer < R; ++peer)
+              if (peer != i && cur.r[peer].w_band == 0) res.send_race = true;
+          }
           if (g >= kSlots) {
             // Local consumer must be done reading send_buf[(g - 3) % 3], AND every peer must have
             // received band g - 3 from rank i (so rank i's NIC is done reading send_buf[(g - 3) % 3]),
