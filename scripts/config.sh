@@ -57,14 +57,27 @@ fi
 : "${SPARK_ATTIC_SOCK:=/run/spark-attic/attic.sock}"
 : "${SPARK_ATTIC_KEY_FILE:=/etc/spark-attic/key}"
 
-# --- Vision & video side-encoder (rank 0, ~1 GB GPU) ------------------------------------------------------------------
+# --- Vision & video side-encoder (rank 0 unless VISION_HOST, ~1 GB GPU) -------------------------------------------------
 : "${VISION:=1}"                    # 1 = enable image & video input via tools/vision/vision_encoder.py
-: "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder
+: "${VISION_PORT:=18950}"           # TCP port for the vision side-encoder (loopback, or VISION_BIND with VISION_HOST)
 : "${VISION_MAX_IMAGES:=50}"        # max images/frames per request (up to 100)
 : "${VISION_MAX_ROWS:=55000}"       # max image tokens per request (~50 full-res images)
 : "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
 : "${VISION_CACHE_MB:=1024}"        # host-RAM cache of encoded image rows, keyed by image sha256 (0 = off)
 : "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
+: "${VISION_HOST:=}"                # empty = run the encoder on rank 0; or an SSH target (e.g. the value of WORKER3) to run it there
+: "${VISION_BIND:=}"                # with VISION_HOST: a private IPv4 address of that host to listen on (use its fabric address)
+: "${VISION_REMOTE_DIR:=dsgb10/vision}" # with VISION_HOST: staging dir on that host, relative to its home
+: "${VISION_REMOTE_PYTHON:=}"       # with VISION_HOST: python on that host with torch+PIL+safetensors+av (empty = VISION_PYTHON when it is a path)
+
+# --- Memory guard (dsfront on rank 0; empty = built-in default) -------------------------------------------------------
+: "${MEMORY_GUARD:=1}"              # 0 = admit everything regardless of MemAvailable
+: "${MEMORY_GUARD_WARN_MIB:=}"      # default 4096
+: "${MEMORY_GUARD_PROTECT_MIB:=}"   # default 3072: requests with images or video are refused below this
+: "${MEMORY_GUARD_DRAIN_MIB:=}"     # default 2048: all new requests are refused below this
+: "${MEMORY_GUARD_CRITICAL_MIB:=}"  # default 1536
+: "${MEMORY_GUARD_HYSTERESIS_MIB:=}" # default 512: a level is left only above its threshold plus this
+: "${MEMORY_GUARD_RECOVER_S:=}"     # default 10: ...held for this many seconds
 
 # --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------
 : "${OEA:=off}"                       # off = strictly lossless multi-user MoE; set 4,12,9 for +15-16% c16 tok/s
