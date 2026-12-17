@@ -103,13 +103,22 @@ DRY_RUN=1 ./start.sh
 
 ### Four Sparks cabled as a ring (no switch)
 
-For four Sparks cabled directly in a ConnectX-7 ring (`rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0`, one subnet per cable):
+For four Sparks cabled directly in a ConnectX-7 ring (`rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0`, one subnet per PCI domain on each cable — see [`homelab.conf`](ds41f-4xgx10-switchless/fleet/homelab.conf)):
 
 ```bash
 ./start-switchless.sh
 ```
 
 `./start-switchless.sh` runs `./start.sh` with `FABRIC_MODE=ring`, keeping `DSGB10_RING_DIRECT` and `DSGB10_RING_RSBAL` off so neighbours relay to the opposite rank.
+
+To verify that each ring link uses two distinct PCI domains and consistent netdev / RDMA `active_mtu` values across both paths and ends (read-only, advisory):
+
+```bash
+python3 scripts/fleet-doctor.py --check-ring                                   # inspect each running rank's fleet file
+python3 scripts/fleet-doctor.py --check-ring --ring-fleet ~/fleet.conf --json  # check a shared fleet file before startup
+```
+
+List `WORKER`, `WORKER2`, and `WORKER3` in physical ring order in `scripts/local.sh`. The [reference ring](ds41f-4xgx10-switchless/docs/ring.md#the-ring) uses netdev MTU `9000` and RDMA `active_mtu` `4096` (consistent smaller sizes also pass). Missing data (e.g. no `ibv_devinfo`) is reported as `UNKNOWN`; `--json` exposes per-rank endpoints under `nodes[].ring`.
 
 ## Using with Claude Code
 
