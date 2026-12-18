@@ -66,7 +66,7 @@ text request afterwards: 15/15 on the test port and 15/15 through the public gat
 
 | | per image |
 |---|---|
-| encoder (warm) | 100-160 ms for 200-450 tokens; ~0.4-0.55 s for the first image after a start |
+| encoder (warm) | 100-160 ms for 200-450 tokens, the first image after a start included |
 | TTFT added vs the same question without the image | 0.17-0.34 s (median ~0.26 s) test port; 0.18-0.47 s public |
 | rows per image here | 214-460 tokens (max 1024) |
 
@@ -191,6 +191,11 @@ Measured with 10 images in a 73k-token transcript, which the front end re-sends 
 request before, 1-4 ms after the first turn. The cache belongs to the encoder process and keys on the image's bytes
 alone: the rows are a function of those bytes and of the checkpoint the process was started with, so another
 checkpoint, or a restart, starts empty.
+
+At start the encoder listens at once and encodes one small image of its own before it serves (`warm-up: 13x13 tokens
+(184 rows) in N s` in its log), so the weights are on the GPU and CUDA is initialised when the first request is
+worked on; a request that arrives meanwhile waits for the warm-up and is answered after it. Nothing of that image stays
+in the cache or on the GPU. A warm-up that fails is logged and the encoder serves anyway.
 
 If the encoder is down, image requests answer 503 and text requests are unaffected. Tests: `tools/vision/imgtest.py`
 (correctness + TTFT), `tools/vision/conc_img.py` (8 users + one image / text control).

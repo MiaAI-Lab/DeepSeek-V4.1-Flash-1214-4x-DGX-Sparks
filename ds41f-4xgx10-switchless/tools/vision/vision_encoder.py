@@ -405,6 +405,32 @@ def handle(req):
     return out, b"".join(blobs)
 
 
+def warm():
+    """One small image through measure and encode before the first request is served, so that it does
+    not pay for what only happens once in a process: the weights read and put on the GPU (`load`), the
+    CUDA context, the libraries' first calls. Nothing of it is kept: not in the cache, not on the GPU.
+    64 x 64 is scaled up to the smallest grid an image gets (vision_min_pixels), the one of any small
+    picture. A failure is logged and the encoder serves anyway: a request would fail the same way and
+    say so to its client."""
+    t0 = time.time()
+    try:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (127, 127, 127)).save(buf, "PNG")
+        with _lock:
+            try:
+                patches, types, grid = measure(buf.getvalue())
+                span, g = encode(patches, types, grid)
+                rows = len(span.view(torch.int16).cpu().numpy().tobytes()) // (2 * span.shape[1])
+                del patches, types, span
+            finally:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        log(f"warm-up: {g[2]}x{g[3]} tokens ({rows} rows) in {time.time() - t0:.1f} s")
+    except Exception as e:  # noqa: BLE001
+        log("warm-up failed (the first image will say why):", repr(e))
+
+
 def recv_exact(s, n):
     b = bytearray()
     while len(b) < n:
@@ -452,6 +478,7 @@ class H(socketserver.BaseRequestHandler):
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64  # connections made during the warm-up wait here; past it they retry seconds apart
 
 
 def unloader():
@@ -468,8 +495,13 @@ def unloader():
 if __name__ == "__main__":
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
-    threading.Thread(target=unloader, daemon=True).start()
+    # The port listens before the warm-up and is served after it: a connection made meanwhile waits in the
+    # listen queue and is answered when the warm-up has ended (a front-end that kept running through an
+    # encoder restart gets its rows late, not a refusal).
     srv = S((a.host, a.port), H)
+    warm()
+    _last = time.time()
+    threading.Thread(target=unloader, daemon=True).start()
     log(f"listening on {a.host}:{a.port}; image cache {a.cache_mb} MiB" if a.cache_mb > 0
         else f"listening on {a.host}:{a.port}; image cache off")
     srv.serve_forever()

@@ -9,6 +9,7 @@ import base64
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -80,6 +81,24 @@ class CacheTests(unittest.TestCase):
         self.enc.handle({"images": [image(40, 2)]})  # the newest is still there: no ViT
         self.assertEqual(len(self.enc.calls), 4)
         self.assertLessEqual(self.enc._cache_bytes, 1 << 20, "the budget always holds")
+
+    def test_the_warm_up_encodes_once_and_keeps_nothing(self):
+        with patch.object(self.enc, "measure", lambda raw: (raw, torch.zeros(184, dtype=torch.int64), (39, 39, 13, 13))), \
+                patch.object(self.enc, "log") as log:
+            self.enc.warm()
+        self.assertEqual(len(self.enc.calls), 1, "one image went through the ViT")
+        self.assertTrue(self.enc.calls[0].startswith(b"\x89PNG"))
+        self.assertEqual((len(self.enc._cache), self.enc._cache_bytes), (0, 0), "and is not in the cache")
+        self.assertIn("13x13 tokens (184 rows)", log.call_args[0][0])
+
+    def test_a_failed_warm_up_is_logged_and_not_raised(self):
+        def broken(raw):
+            raise RuntimeError("no GPU")
+
+        with patch.object(self.enc, "measure", broken), patch.object(self.enc, "log") as log:
+            self.enc.warm()
+        self.assertIn("warm-up failed", log.call_args[0][0])
+        self.assertEqual(len(self.enc._cache), 0)
 
     def test_the_cache_is_off_at_budget_zero(self):
         enc = load_encoder(max_rows=40000, cache_mb=0)
