@@ -357,7 +357,7 @@ start_remote_vision_encoder() {
   stop_vision_encoder || true
   local d="$VISION_REMOTE_DIR"
   log "Starting vision/video side-encoder on $VISION_HOST at $(vision_addr) (max_images=${VISION_MAX_IMAGES}, max_rows=${VISION_MAX_ROWS}, cache_mb=${VISION_CACHE_MB})..."
-  vision_ssh "cd ~ && setsid nohup '$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
+  vision_ssh "cd ~ || exit 1; setsid nohup '$VISION_REMOTE_PYTHON' '$d/code/vision_encoder.py' --model \"\$HOME/$d/model\" \
     --host '$VISION_BIND' --port '$VISION_PORT' --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
     --cache-mb '$VISION_CACHE_MB' > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
     || fail E_VISION "Could not start the vision encoder on $VISION_HOST."
