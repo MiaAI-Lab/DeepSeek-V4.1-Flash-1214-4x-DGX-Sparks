@@ -30,6 +30,7 @@
 #include <tuple>
 #include <vector>
 
+#include "model/config.h"
 #include "server/weave.h"
 
 using srv::weave::Entry;
@@ -314,7 +315,36 @@ static bool image_turns() {
          !can_interleave(100, false, false) && can_interleave(100, true, false);
 }
 
+// Exercise the real note_prefilled + ring_restart + prefill_uses_local_pair contract.
+static bool local_pair_rewind() {
+  using namespace srv::weave;
+  // 1. Local-pair chunk [0, 1024) skips carries -> odd rewind to 1023 must step back to 1022.
+  int w = 0, clo = 0;
+  note_prefilled(w, clo, 0, 1024, model::prefill_uses_local_pair(0, 1024, true));
+  if (w != 1024 || clo != 1024) return false;
+  if (ring_restart(1024, 1023, 0, clo, w) != 1022) return false;
+  if (ring_restart(1024, 1022, 0, clo, w) != 1022) return false;
+
+  // 2. Follow-up short chunk [1024, 1030) writes carries: odd rewind inside it stays at 1025,
+  //    while odd rewind into the earlier local-pair chunk still steps back to 1022.
+  note_prefilled(w, clo, 1024, 6, model::prefill_uses_local_pair(1024, 6, true));
+  if (w != 1030 || clo != 1024) return false;
+  if (ring_restart(1030, 1025, 0, clo, w) != 1025) return false;
+  if (ring_restart(1030, 1023, 0, clo, w) != 1022) return false;
+
+  // 3. Disabled flag, unaligned pos, short (<64), or odd chunk writes carries -> odd rewind stays at 1023.
+  for (auto [pos, rows, en] : std::initializer_list<std::tuple<int, int, bool>>{
+           {0, 1024, false}, {4, 1024, true}, {0, 62, true}, {0, 1023, true}}) {
+    int tw = 0, tc = 0;
+    note_prefilled(tw, tc, pos, rows, model::prefill_uses_local_pair(pos, rows, en));
+    if (tc != 0) return false;
+  }
+  if (ring_restart(1024, 1023, 0, 0, 1024) != 1023) return false;
+  return true;
+}
+
 int main() {
+  if (!local_pair_rewind()) return std::printf("local_pair_rewind failed\n"), 1;
   if (!image_turns()) return std::printf("image restart boundary failed\n"), 1;
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
   if (!ced_boundaries()) return std::printf("ced_boundaries: CED chunking triggered pc.more or out-of-range rows\n"), 1;

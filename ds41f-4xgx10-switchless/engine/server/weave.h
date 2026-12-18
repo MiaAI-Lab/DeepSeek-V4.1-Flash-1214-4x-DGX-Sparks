@@ -17,6 +17,22 @@ constexpr bool can_interleave(int weave_ms, bool ced, bool owns_images) {
   return weave_ms > 0 && ced && !owns_images;
 }
 
+// Advance live ring/carry bounds after a prefill chunk [pos, pos + rows).
+// When `skips_carry` is true (local ratio-2 pair compression), carries for
+// positions in the chunk were not written, so `clo` advances past the chunk.
+constexpr void note_prefilled(int& w, int& clo, int pos, int rows, bool skips_carry) {
+  w = std::max(w, pos + rows);
+  if (skips_carry) clo = std::max(clo, pos + rows);
+}
+
+// Latest valid restart <= cap from a ring ending at `end`, whose ring entries
+// are exact for [max(lo, w - 256), end) and carries for [max(clo, w - 16), end).
+constexpr int ring_restart(int end, int cap, int lo, int clo, int w) {
+  int q = std::min(cap, end);
+  if ((q & 1) && q - 1 < std::max(clo, w - 16)) --q;
+  return q >= 0 && std::max(0, q - 128) >= std::max(lo, w - 256) ? q : -1;
+}
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // A prompt read in progress, as the decisions see it.

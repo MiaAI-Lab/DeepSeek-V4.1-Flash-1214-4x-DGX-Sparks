@@ -1922,6 +1922,14 @@ int verified_publish() {
   }();
   return m;
 }
+bool pf_local_pair() {
+  static const bool on = [] {
+    const int v = parse_strict_int_env("DSGB10_PF_LOCAL_PAIR", 1);
+    if (v != 0 && v != 1) die("DSGB10_PF_LOCAL_PAIR=%d: expected 0 or 1", v);
+    return v != 0;
+  }();
+  return on;
+}
 
 RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   RankConfig c{};
@@ -1947,6 +1955,7 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   c.channel_cap = channel_cap;
   c.pf_segment = pf_segment();
   c.verified_publish = verified_publish();
+  c.pf_local_pair = pf_local_pair() ? 1 : 0;
   return c;
 }
 
