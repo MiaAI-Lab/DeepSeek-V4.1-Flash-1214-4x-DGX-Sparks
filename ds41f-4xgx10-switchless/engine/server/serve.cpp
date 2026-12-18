@@ -29,8 +29,9 @@
 // working buffers, or loaded from the store's pages); entries from q on are rewritten as the prefill
 // passes them, and no row reads an entry beyond its own position.
 // The ring's entries are exact for positions [max(lo, w - 256), end) and the carries' for [max(clo,
-// w - 16), end): lo is where the state's lineage begins (a restored snapshot's first position), w past
-// the last position anything wrote (a queued step, rejected drafts, the draft module's block keys).
+// w - 16), end): lo is where the state's lineage begins (a restored snapshot's first position), clo also
+// advances past local-pair prefill chunks that skip per-row carries, and w is past the last position
+// anything wrote (a queued step, rejected drafts, the draft module's block keys).
 // The draft module's windows (DSpark) follow the ring: every snapshot and restart carries them.
 //
 // CED (ServeOptions::ced, docs/ced.md): a turn of at least 128 new positions (n - q >= 128) runs the
@@ -390,6 +391,10 @@ struct Session {
   // WARM (DSGB10_REUSE_EXACT): positions [0, pf) of the history hold what the prefill path computed (a cold
   // prefill's bits); from pf on they are the decode step's (generated tokens, a step of prompt rows)
   int pf = 0;
+
+  void prefilled(int pos, int rows) {
+    weave::note_prefilled(w, clo, pos, rows, model::prefill_uses_local_pair(pos, rows));
+  }
 };
 
 // WARM: DSGB10_REUSE_EXACT=L (default 0: as before).
@@ -942,11 +947,7 @@ class Server {
     };
     // with the ring and the carries as they were at position `end` (exact for [max(lo, w - 256), end)
     // and [max(clo, w - 16), end)), at most at `cap`
-    auto from_ring = [](int end, int cap, int lo, int clo, int w) {
-      int q = std::min(cap, end);
-      if ((q & 1) && q - 1 < std::max(clo, w - 16)) --q;
-      return q >= 0 && std::max(0, q - 128) >= std::max(lo, w - 256) ? q : -1;
-    };
+    auto from_ring = weave::ring_restart;
     // CED: else the latest restart that replays the decoder
     auto ring = [&](int end, int lo, int clo, int w, int dec_lo) {
       const int q = from_ring(end, p, lo, clo, w);
@@ -1631,13 +1632,13 @@ class Server {
     const bool c1 = owner_.cancelled, c2 = owner_.cancelled2;
     const auto &p1 = r1.prompt(), &p2 = r2.prompt();
     ++r1.tu().chunks;
-    S1->w = std::max(S1->w, owner_.rows);
+    S1->prefilled(0, owner_.rows);
     S1->hist.insert(S1->hist.end(), p1.begin(), p1.begin() + owner_.rows);
     r1.pos = owner_.rows;
     r1.replay_done = !c1;
     r1.tu().pending = !c1;
     ++r2.tu().chunks;
-    S2->w = std::max(S2->w, owner_.rows2);
+    S2->prefilled(0, owner_.rows2);
     S2->hist.insert(S2->hist.end(), p2.begin(), p2.begin() + owner_.rows2);
     r2.pos = owner_.rows2;
     r2.replay_done = !c2;
@@ -1753,7 +1754,7 @@ class Server {
       else if (was_split_replay && owner_.snaps[i] == n) r.end_snap = true;
     }
     ++tu.chunks;
-    S->w = std::max(S->w, owner_.pos + owner_.rows);
+    S->prefilled(owner_.pos, owner_.rows);
     S->hist.insert(S->hist.end(), prompt.begin() + owner_.pos, prompt.begin() + owner_.pos + owner_.rows);
     r.pos += owner_.rows;
     ws_.pf = owner_.pf_after;
@@ -1916,7 +1917,7 @@ class Server {
           if (!last || split_replay) tu.add_split(m_);
           else tu.pending = true;
           ++tu.chunks;
-          S->w = std::max(S->w, pos + R);
+          S->prefilled(pos, R);
         }
       }
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);

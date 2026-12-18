@@ -83,4 +83,10 @@ constexpr int idx_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : L
 constexpr int kKvSlots = 4;
 constexpr int kv_slot(int L) { return L == 2 ? 0 : L == 8 ? 1 : L == 14 ? 2 : 3; }
 
+// Eligibility for local ratio-2 prefill compression (gathers complete pairs
+// without writing per-row carries).
+constexpr bool prefill_uses_local_pair(int pos, int rows, bool enabled) {
+  return enabled && (pos & 7) == 0 && (rows & 1) == 0 && rows >= 64;
+}
+
 }  // namespace model

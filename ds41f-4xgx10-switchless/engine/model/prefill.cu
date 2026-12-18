@@ -715,8 +715,6 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
   static const bool pf_wpf_fuse = !std::getenv("DSGB10_PF_WPF_FUSE") || std::atoi(std::getenv("DSGB10_PF_WPF_FUSE")) != 0;
   static const bool pf_pack_qkv = !std::getenv("DSGB10_PF_PACK_QKV") || std::atoi(std::getenv("DSGB10_PF_PACK_QKV")) != 0;
-  static const bool pf_local_pair =
-      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
   const bool fuse_wpf = pf_wpf_fuse && idx_stride && idx_src(L) && L < 20 && !reindex(L) && M >= 512;
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
@@ -724,7 +722,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const bool toa = p.toa && L < 20 && win_lo < 0 && M >= 64;
   const bool pack_qkv = (pf_pack_qkv && M >= 64) || toa;
   const bool need_q_ag = !toa || (idx_stride && idx_src(L) && M >= 512);
-  const bool local_pair = pf_local_pair && ncomp == 2 && (a & 7) == 0 && (M & 1) == 0 && M >= 64 &&
+  const bool local_pair = ncomp == 2 && prefill_uses_local_pair(a, M) &&
                           (a / 2 + 2 * Q) <= kvs[kv_slot(L)].cap;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
@@ -1370,9 +1368,7 @@ void Model::Impl::ced_project(int a, int M) {
   const LayerW& w = lw[L];
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-  static const bool pf_local_pair =
-      !std::getenv("DSGB10_PF_LOCAL_PAIR") || std::atoi(std::getenv("DSGB10_PF_LOCAL_PAIR")) != 0;
-  const bool local_emit = pf_local_pair && (a & 3) == 0 && M >= 64 && (a + 4 * p.rq) <= k.cap;
+  const bool local_emit = pf_local_pair() && (a & 3) == 0 && M >= 64 && (a + 4 * p.rq) <= k.cap;
   if (p.n > 0) {
     dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
