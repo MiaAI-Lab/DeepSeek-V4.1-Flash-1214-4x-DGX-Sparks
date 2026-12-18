@@ -1126,11 +1126,12 @@ class Server {
     return oldest > 0.0 ? oldest : last_decode_out_s_;
   }
 
-  static int next_slice_end(bool ced, bool replay, int lbeg) {
-    if (replay) return lbeg < 30 ? 30 : model::kLayers;
-    if (ced) return lbeg < 7 ? 7 : (lbeg < 15 ? 15 : 20);
-    return lbeg < 10 ? 10 : (lbeg < 20 ? 20 : (lbeg < 30 ? 30 : model::kLayers));
-  }
+  static constexpr uint64_t kEngramNoYieldMask = [] {
+    uint64_t mask = 0;
+    for (int l = 0; l < model::kLayers; ++l)
+      if (model::engram_layer(l)) mask |= uint64_t(1) << l;
+    return mask;
+  }();
 
   // Installed image rows are shared across slots until end(). Fully reused images need no rows.
   // Global --exact also runs whole: chunk sizes can affect whether the tail uses a decode step.
@@ -1661,7 +1662,8 @@ class Server {
     Turn& tu = r.tu();
     r.idle_s += now_s() - r.t_chunk;
     const int lbeg = owner_.next_layer;
-    const int lend = draining_stop ? owner_.end_layer : next_slice_end(owner_.ced, owner_.replay, lbeg);
+    const int lend = draining_stop ? owner_.end_layer
+                                   : weave::slice_end(owner_.ced, owner_.replay, lbeg, owner_.rows, owner_.end_layer, kEngramNoYieldMask);
     if (!draining_stop && !rot_.empty() && pf_deadline_on()) {
       const double old = oldest_live_decode_enqueue_s();
       if (old > 0.0) {
