@@ -53,13 +53,16 @@ struct RankConfig {
   uint32_t channel_cap = 0;
   int32_t pf_segment = 0;
   int32_t verified_publish = 0;
+  int32_t pf_scratch = 0;
 };
-static_assert(sizeof(RankConfig) == 52, "RankConfig must have no padding");
+static_assert(sizeof(RankConfig) == 56, "RankConfig must have no padding");
 static_assert(offsetof(RankConfig, pf_segment) == 44, "RankConfig::pf_segment offset");
 static_assert(offsetof(RankConfig, verified_publish) == 48, "RankConfig::verified_publish offset");
+static_assert(offsetof(RankConfig, pf_scratch) == 52, "RankConfig::pf_scratch offset");
 RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows);
 int pf_segment();
 int verified_publish();
+int pf_scratch();
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
   int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
   const int mode = gsample_mode();

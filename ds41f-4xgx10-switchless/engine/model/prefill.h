@@ -63,13 +63,13 @@ struct Prefill {
   uint8_t *yq, *ys, *qq, *qs, *qq_s, *qs_s, *oq, *os, *gath;
   uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
-  int *tok, *pos, *pos_s, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
+  int *tok, *pos, *pos_s, *ridx, *counters, *topk_mine, *topk_tmp, *topk[kIdxSlots], *pool;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
   uint16_t *keys, *bkeys, *topkey, *poolkey;
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
   float* iqw;
-  void* moe_ws;
+  uint8_t* moe_ws;
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
