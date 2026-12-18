@@ -146,6 +146,8 @@ struct Request {
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
+  uint32_t profile = 0;       // 0 = stock, 1 = GLP
+  uint64_t profile_fp = 0;    // rank-independent profile fingerprint (0 for stock)
 };
 
 struct Event {
@@ -272,7 +274,9 @@ class Io {
       if (p.size() < sizeof r.h) return false;
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
-      const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
+      const size_t prof_bytes = (r.h.flags & fe::kFlagProfile) ? sizeof(fe::SubmitProfile) : 0;
+      const size_t arr_end = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
+      const size_t base = arr_end + prof_bytes;
       if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
@@ -284,6 +288,12 @@ class Io {
         std::memcpy(r.pred.data(), a + (r.stop.size() + r.prompt.size()) * 4, r.pred.size() * 4);
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
+      }
+      if (r.h.flags & fe::kFlagProfile) {
+        fe::SubmitProfile sp{};
+        std::memcpy(&sp, p.data() + arr_end, sizeof sp);
+        r.profile = sp.profile_id;
+        r.profile_fp = sp.profile_fp;
       }
       if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
         uint32_t ni = 0;
@@ -390,6 +400,8 @@ struct Session {
   // WARM (DSGB10_REUSE_EXACT): positions [0, pf) of the history hold what the prefill path computed (a cold
   // prefill's bits); from pf on they are the decode step's (generated tokens, a step of prompt rows)
   int pf = 0;
+  uint32_t profile = 0;
+  uint64_t profile_fp = 0;
 };
 
 // WARM: DSGB10_REUSE_EXACT=L (default 0: as before).
@@ -431,7 +443,7 @@ bool end_early() {
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
 // whole or not at all): a header, then each session: id, handle, restart ranges, LRU clock and time,
 // history, encoder-only snapshots.
-constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '1'};
+constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '2'};
 struct SrvHeader {
   char magic[8];
   uint64_t gen;  // the store's (state.cu): both indexes come from the same stop
@@ -655,6 +667,8 @@ class Server {
         s.h = r.get<int32_t>(), s.pe_snap = r.get<int32_t>();
         s.end_lo = r.get<int32_t>(), s.end_clo = r.get<int32_t>(), s.end_w = r.get<int32_t>(), s.end_dec_lo = r.get<int32_t>();
         s.pf = r.get<int32_t>();
+        s.profile = r.get<uint32_t>();
+        s.profile_fp = r.get<uint64_t>();
         s.used = r.get<uint64_t>();
         s.t_used = r.get<double>();
         const int nh = r.get<int32_t>(), ne = r.get<int32_t>();
@@ -666,7 +680,9 @@ class Server {
         for (int32_t& t : s.hist) t = r.get<int32_t>();
         s.enc_snaps.resize(ne);
         for (int& e : s.enc_snaps) e = r.get<int32_t>();
-        bool ok = r.ok && id && !kept.count(id) && s.h > 0 && wall - s.t_used <= o_.keep_age_s;
+        const bool prof_ok = (s.profile == 0 && s.profile_fp == 0) ||
+                             (s.profile == 1 && m_.glp_loaded() && s.profile_fp == m_.glp_profile_fp());
+        bool ok = r.ok && id && !kept.count(id) && s.h > 0 && prof_ok && wall - s.t_used <= o_.keep_age_s;
         for (const int32_t t : s.hist) ok = ok && t >= 0 && t < model::kVocab;
         const model::Model::StateInfo si = m_.state_info(s.h);
         ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh;
@@ -777,6 +793,7 @@ class Server {
       put<uint64_t>(f, id), put<int32_t>(f, s.h), put<int32_t>(f, s.pe_snap);
       put<int32_t>(f, s.end_lo), put<int32_t>(f, s.end_clo), put<int32_t>(f, s.end_w), put<int32_t>(f, s.end_dec_lo);
       put<int32_t>(f, s.pf);
+      put<uint32_t>(f, s.profile), put<uint64_t>(f, s.profile_fp);
       put<uint64_t>(f, s.used), put<double>(f, s.t_used);
       put<int32_t>(f, (int32_t)s.hist.size()), put<int32_t>(f, (int32_t)s.enc_snaps.size());
       for (const int32_t t : s.hist) put<int32_t>(f, t);
@@ -892,11 +909,12 @@ class Server {
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
   // sees it. The slots' sessions stay where they are (every command pins them).
-  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt) {
+  void unspill(const Request& rq, const std::vector<int32_t>& prompt) {
+    const fe::SubmitHeader& h = rq.h;
     Session* x = find(h.session_id);
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
-    if (!x) return;
+    if (!x || x->profile != rq.profile || x->profile_fp != rq.profile_fp) return;
     const model::Model::StateInfo si = m_.state_info(x->h);
     if (!si.on_disk) return;
     // Disk metadata gives an upper bound. Re-plan after a possibly partial restore.
@@ -1040,6 +1058,12 @@ class Server {
     else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
     else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
+    else if (!((f.rq.profile == 0 && f.rq.profile_fp == 0) ||
+               (f.rq.profile == 1 && m_.glp_loaded() && f.rq.profile_fp == m_.glp_profile_fp())))
+      err = "unavailable or mismatched steering profile";
+    else if (const Session* ex = find(h.session_id);
+             ex && (ex->profile != f.rq.profile || ex->profile_fp != f.rq.profile_fp))
+      err = "session profile mismatch";
     for (const int32_t t : f.rq.prompt)
       if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
     for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
@@ -1243,13 +1267,18 @@ class Server {
     const int n = (int)prompt.size();
     Turn& tu = r.tu();  // the log splits a request's first run
     forget_evicted();
-    unspill(h, prompt);
+    unspill(f.rq, prompt);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
     Session* src = S;
     uint64_t src_id = h.session_id;
-    if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
+    if (!S && h.base_session_id) {
+      Session* cand = find(h.base_session_id);
+      if (cand && cand->profile == f.rq.profile && cand->profile_fp == f.rq.profile_fp)
+        src = cand, src_id = h.base_session_id;
+    }
+    if (src && (src->profile != f.rq.profile || src->profile_fp != f.rq.profile_fp)) src = nullptr;
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
@@ -1306,6 +1335,8 @@ class Server {
     if (!S) {
       Session ns;
       ns.h = next_h_++;
+      ns.profile = f.rq.profile;
+      ns.profile_fp = f.rq.profile_fp;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
     }
     if (src) {
@@ -1429,6 +1460,7 @@ class Server {
     Cmd c{};
     c.op = kCmdPrefill;
     c.slot = s;
+    c.glp = (int32_t)f.rq.profile;
     c.pos0 = owner_.pos;
     c.rows = owner_.rows;
     c.sp = f.sp;
@@ -1553,6 +1585,7 @@ class Server {
       Cmd c{};
       c.op = kCmdPrefill;
       c.slot = s;
+      c.glp = (int32_t)f.rq.profile;
       c.pos0 = n;
       c.rows = kReplay;
       c.flags = kPfCed | kPfSample | kPfReplayOnly;
@@ -1615,6 +1648,7 @@ class Server {
       ws_.pf = pf_copy;
       Cmd c{};
       c.slot = s;
+      c.glp = (int32_t)f.rq.profile;
       c.pos0 = pos;
       c.rows = R;
       c.sp = f.sp;
@@ -1959,6 +1993,7 @@ class Server {
     Cmd c{};
     c.op = kCmdDecode;
     c.slot = S->slot;
+    c.glp = (int32_t)f.rq.profile;
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
@@ -2092,7 +2127,7 @@ class Server {
       const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
       rejoin(*S[k], pos, f.rq.h.req_id);
       BatchEntry& x = e[k];
-      x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
+      x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back(), x.glp = (int32_t)f.rq.profile;
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
       x.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
       x.limit = m_.slot_ctx(S[k]->slot), x.snap_every = o_.snap_every;
@@ -2488,7 +2523,16 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  Frame hello_f(fe::kHelloEngine);
+  hello_f.add(&hi).add(o.name.data(), o.name.size());
+  const uint32_t n_prof = m.glp_loaded() ? 1u : 0u;
+  hello_f.add(&n_prof);
+  if (m.glp_loaded()) {
+    const std::string& pn = m.glp_model_name();
+    const fe::EngineProfileHeader ph{1u, (uint32_t)pn.size(), m.glp_profile_fp()};
+    hello_f.add(&ph).add(pn.data(), pn.size());
+  }
+  Io io(o.socket, hello_f.take());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log

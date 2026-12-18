@@ -233,7 +233,7 @@ mod tests {
             let task = tokio::spawn(async move { connection(&inner, socket).await });
             let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
             assert!(matches!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::Hello { version: VERSION }));
-            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into() });
+            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into(), profiles: Vec::new() });
             peer.write_all(&hello.encode()).await.unwrap();
             assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
 
@@ -253,6 +253,8 @@ mod tests {
                 prompt: vec![4],
                 images: None,
                 prediction: Vec::new(),
+                profile_id: 0,
+                profile_fp: 0,
             };
             let (request, pending) = client.submit(submit(1)).unwrap();
             let (marker, mut marker_events) = client.submit(submit(2)).unwrap();

@@ -13,7 +13,7 @@ use crate::encoding::{
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_PROFILE, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -437,15 +437,27 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(e) = check_auth(&app, &headers) {
         return e.response();
     }
-    let max_len = app.engine.info().map(|i| i.max_context);
+    let info = app.engine.info();
+    let max_len = info.as_ref().map(|i| i.max_context);
     // OpenAI's list, with the fields of Anthropic's beside them (type, display_name, created_at; has_more,
     // first_id, last_id), so that either kind of client reads it
     let name = &app.cfg.model_name;
-    let body = json!({"object": "list", "data": [{
+    let mut data = vec![json!({
         "id": name, "object": "model", "created": 0, "owned_by": "dsgb10",
         "root": name, "max_model_len": max_len,
-        "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"}],
-        "has_more": false, "first_id": name, "last_id": name});
+        "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"})];
+    let mut last_id = name.clone();
+    if let Some(info) = info {
+        for pr in info.profiles {
+            last_id = pr.name.clone();
+            data.push(json!({
+                "id": pr.name, "object": "model", "created": 0, "owned_by": "dsgb10",
+                "root": name, "max_model_len": max_len,
+                "type": "model", "display_name": pr.name, "created_at": "1970-01-01T00:00:00Z"}));
+        }
+    }
+    let body = json!({"object": "list", "data": data,
+        "has_more": false, "first_id": name, "last_id": last_id});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -453,6 +465,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
+    pub model: Option<String>,
     pub prompt: String,
     pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
@@ -800,7 +813,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let ignore_eos = truthy(r.get("ignore_eos"));
     let stream = truthy(r.get("stream"));
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
+    let model = r.get("model").and_then(Value::as_str).map(str::to_string);
     Ok(Prepared {
+        model,
         prompt,
         special_spans,
         mode,
@@ -1181,13 +1196,31 @@ impl Drop for PlanGuard {
     }
 }
 
+fn resolve_profile(app: &App, info: &crate::protocol::HelloEngine, requested: Option<&str>) -> Result<(u32, u64), ApiError> {
+    let Some(req) = requested else {
+        return Ok((0, 0));
+    };
+    if req == app.cfg.model_name {
+        return Ok((0, 0));
+    }
+    if let Some(pr) = info.profiles.iter().find(|pr| pr.name == req) {
+        return Ok((pr.id, pr.fingerprint));
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        format!("unknown or unavailable model {req:?}"),
+    ))
+}
+
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    let (profile_id, profile_fp) = resolve_profile(app, &info, p.model.as_deref())?;
     if !p.images.is_empty() {
-        return start_images(app, p, pass, info, received_at).await;
+        return start_images(app, p, pass, info, profile_id, profile_fp, received_at).await;
     }
     let (plan, prediction, guard) = {
         let app2 = app.clone();
@@ -1210,10 +1243,10 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
             let (plan, released) = if special_spans.is_some() {
                 let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan_ids(ids)
+                t.plan_ids_with(profile_fp, ids)
             } else {
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_with(profile_fp, &text, &app2.tok, app2.cfg.tokenize_threads)
             };
             // The blocking task can outlive its caller, so release evictions here after unlocking.
             for s in released {
@@ -1256,13 +1289,16 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
+            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
+            | if profile_id != 0 { FLAG_PROFILE } else { 0 },
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
         images: None,
         prediction,
+        profile_id,
+        profile_fp,
     };
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
@@ -1315,7 +1351,15 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// reused only when the hashes of the images inside the shared prefix are the same (session.rs,
 /// `plan_images`). A reused prefix is already in the engine's state; the spans it does not cover are
 /// injected as before.
-async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
+async fn start_images(
+    app: &Arc<App>,
+    p: &Prepared,
+    pass: Pass,
+    info: crate::protocol::HelloEngine,
+    profile_id: u32,
+    profile_fp: u64,
+    received_at: Instant,
+) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
@@ -1346,7 +1390,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         tokio::task::spawn_blocking(move || {
             let (plan, released) = {
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan_images(&text, &app2.tok, &want, &ids)
+                t.plan_images_with(profile_fp, &text, &app2.tok, &want, &ids)
             };
             for s in released {
                 app2.engine.release(s);
@@ -1384,13 +1428,16 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         flags: FLAG_KEEP
             | FLAG_IMAGES
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+            | if profile_id != 0 { FLAG_PROFILE } else { 0 },
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
+        profile_id,
+        profile_fp,
     };
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
@@ -1522,7 +1569,14 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         Err(e) => return e.response(),
     };
     if p.stream {
-        let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
+        let resp_model = p.model.clone().unwrap_or_else(|| app.cfg.model_name.clone());
+        let wire = OpenAiWire {
+            id: format!("chatcmpl-{}", app.random_hex(24)),
+            created: now_secs(),
+            model: resp_model,
+            include_usage: p.include_usage,
+            app: app.clone(),
+        };
         return stream(app, p, req, pass, received_at, wire);
     }
     let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
@@ -1532,7 +1586,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     dump(&app, &req, &p, &gen);
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
-    let model = app.cfg.model_name.clone();
+    let model = p.model.clone().unwrap_or_else(|| app.cfg.model_name.clone());
     // non-streaming
     let (deltas, End { finish, usage, .. }) = match collect(&mut gen).await {
         Ok(x) => x,
@@ -1597,12 +1651,13 @@ struct OpenAiWire {
     app: Arc<App>,
     id: String,
     created: u64,
+    model: String,
     include_usage: bool,
 }
 
 impl OpenAiWire {
     fn chunk(&self, delta: Value, logprobs: Value, finish: Option<&str>) -> Event {
-        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.app.cfg.model_name,
+        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
                        "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish}]});
         Event::default().data(v.to_string())
     }
@@ -1640,7 +1695,7 @@ impl Wire for OpenAiWire {
         let mut events = vec![self.chunk(json!({}), Value::Null, Some(end.finish.as_str()))];
         if self.include_usage {
             let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
-                           "model": self.app.cfg.model_name, "choices": [], "usage": end.usage.json()});
+                           "model": self.model, "choices": [], "usage": end.usage.json()});
             events.push(Event::default().data(v.to_string()));
         }
         events.push(Event::default().data("[DONE]"));

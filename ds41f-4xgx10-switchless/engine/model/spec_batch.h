@@ -100,6 +100,7 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
           d.pos[R] = ss[k].next_pos0 + j;
           d.slot[R] = d.sess_slot[k];
           d.sess[R] = k;
+          d.glp[R] = d.sess_glp[k];
         }
         continue;
       }
@@ -109,14 +110,18 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
       d.pos[R] = ss[k].next_pos0 + j;
       d.slot[R] = d.sess_slot[k];
       d.sess[R] = k;
+      d.glp[R] = d.sess_glp[k];
     }
   }
   for (int k = ns; k < kMaxSess; ++k) row0[k] = 0;
   if (R < 1) R = 1;  // never: the host launches with an entry on
   d.rows = R;
+  int any_glp = 0;
+  for (int r = 0; r < R; ++r) any_glp |= (d.glp[r] != 0);
+  d.glp_any = any_glp;
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's (wide64: its token too, so that a
     d.tokens[r] = d.tokens[R - 1];      // wide bucket's pad rows compute row R - 1's values and add no experts)
-    d.pos[r] = d.pos[R - 1], d.slot[r] = d.slot[R - 1], d.sess[r] = d.sess[R - 1];
+    d.pos[r] = d.pos[R - 1], d.slot[r] = d.slot[R - 1], d.sess[r] = d.sess[R - 1], d.glp[r] = d.glp[R - 1];
   }
   return R;
 }

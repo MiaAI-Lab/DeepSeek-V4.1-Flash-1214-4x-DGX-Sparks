@@ -65,6 +65,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
+        profiles: Vec::new(),
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));

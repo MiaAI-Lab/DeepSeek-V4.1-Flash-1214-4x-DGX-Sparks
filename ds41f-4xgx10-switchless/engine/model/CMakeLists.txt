@@ -1,10 +1,14 @@
-add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp)
+add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp glp.cu)
 target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 
 add_executable(coll_tests tests/coll_tests.cu)
 target_include_directories(coll_tests PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(coll_tests dsmodel)
+
+add_executable(glp_test tests/glp_test.cu)
+target_include_directories(glp_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(glp_test dsmodel)
 
 # B3: the batch spec step's layout and verdicts (spec_batch.h) against a host reference; host only, no GPU
 add_executable(spec_batch_test tests/spec_batch_test.cu)

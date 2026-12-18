@@ -362,6 +362,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 }
 
 Model::Impl::~Impl() {
+  glp.free();
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
   cudaStreamDestroy(sa);
   cudaStreamDestroy(sb);
@@ -935,10 +936,15 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(4, L, R);
   join(sa);
+  const bool glp_attn = glp_capture_on && glp.has_layer(L) && glp.mean_streams;
   if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
     comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
+    if (glp_attn) glp::steer_sub(sub, R, glp.dir(L), glp.alpha_d, in_d->glp, st, false);
     attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
     attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
+  } else if (glp_attn) {
+    ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, sub, st, in_d->glp, !dumps);
+    glp::attn_fold(sub, x, a_post, a_comb, a_pre, mid, yraw, R, glp.dir(L), glp.alpha_d, in_d->glp, st, true);
   } else {
     ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
   }
@@ -1112,6 +1118,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
+  const bool glp_ffn = glp_capture_on && glp.has_layer(L);
   if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
     if (wide_ar2()) {
       comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
@@ -1120,9 +1127,11 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       ops::f32_to_bf16(ymoe, sub, R * kDim, st);
     }
     attn::hc_post(U(sub), U(mid), f_post, f_comb, R, U(x), st);
+    if (glp_ffn) glp::ffn_post(x, nullptr, nullptr, R, glp.dir(L), glp.alpha_d, glp.mean_streams, in_d->glp, st, false);
     attn::hc_pre(U(x), next_pm, R, nullptr, U(yraw), nullptr, st);
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
+    if (glp_ffn) glp::ffn_post(x, next_pm, yraw, R, glp.dir(L), glp.alpha_d, glp.mean_streams, in_d->glp, st, true);
   }
   if (dumps) {
     dump(sink, L, "ffn_out", pos0, R, sub, kDim * 2);
@@ -1143,13 +1152,17 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     die("model: a step of %d rows of one session (at most %d: config.h kMaxSessRows; more rows need a batch of "
         "several sessions)", R, kMaxSessRows);
   ops::StepIn& in = in_h[n % ops::kInSlots];
+  const int32_t g = (cur_glp && glp.loaded) ? 1 : 0;
   for (int r = 0; r < kMaxRows; ++r) {
     in.tokens[r] = r < R ? tokens[r] : 0;
     const int d = R - 1 - std::min(r, R - 1);  // rows after this one (bench: set_pos_stride)
     in.pos[r] = pos0 + R - 1 - d / pos_group * pos_stride - d % pos_group;
     in.slot[r] = cur_unit;
     in.sess[r] = 0;
+    in.glp[r] = g;
   }
+  for (int k = 0; k < ops::kMaxSess; ++k) in.sess_glp[k] = g;
+  in.glp_any = g;
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
   in.rows = R;
   in.nsess = 1;
@@ -1219,11 +1232,18 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
   ops::StepIn& in = in_h[n % ops::kInSlots];
+  int any_glp = 0;
   for (int r = 0; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
     const int q = std::min(r, R - 1);
     in.tokens[r] = r < R ? b.tokens[r] : 0;
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
+    const int32_t g = (b.glp[q] && glp.loaded) ? 1 : 0;
+    in.glp[r] = g;
+    if (r < R) any_glp |= g;
   }
+  for (int k = 0; k < ops::kMaxSess; ++k) in.sess_glp[k] = 0;
+  for (int r = 0; r < R; ++r) in.sess_glp[b.sess[r]] = in.glp[r];
+  in.glp_any = any_glp;
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
   in.rows = R;
   in.nsess = b.nsess;
@@ -1252,12 +1272,15 @@ uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink*
   uint32_t eager = flags & (kFlagInject | kFlagInjectSub | kFlagLogits);
   if (rank == 0 && sink) eager |= flags & kFlagDump;
   const int slot = (int)(n % ops::kOutSlots);
+  const int glp_on = (glp.loaded && in_h[n % ops::kInSlots].glp_any != 0) ? 1 : 0;
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
-  if (opt.graphs && !eager && warm[R]) {
-    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx), st));
+  if (opt.graphs && !eager && warm[R][glp_on]) {
+    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx, glp_on), st));
   } else {
+    glp_capture_on = glp_on != 0;
     forward(R, ctx, flags, sink, pos0);
-    warm[R] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
+    glp_capture_on = false;
+    warm[R][glp_on] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
   }
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   n_steps = n + 1;
@@ -1316,8 +1339,8 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   return o;
 }
 
-cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
-  const auto key = std::make_pair(R, ctx);
+cudaGraphExec_t Model::Impl::graph(int R, int ctx, int glp_on) {
+  const auto key = std::make_tuple(R, ctx, glp_on);
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
   cudaGraph_t g;
@@ -1326,7 +1349,9 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   // DSGB10_TF_SESSROWS): a wide given step runs what the batch step graph's solo bodies run. Never set in serve.
   static const bool tf_solo = getenv("DSGB10_TF_SOLO") && atoi(getenv("DSGB10_TF_SOLO")) > 0;
   g_xbody = tf_solo && exact_solo() && R > kDecodeRows;
+  glp_capture_on = glp_on != 0 && glp.loaded;
   forward(R, ctx, 0, nullptr, 0);
+  glp_capture_on = false;
   g_xbody = false;
   CUDA_CHECK(cudaStreamEndCapture(st, &g));
   cudaGraphExec_t e;
@@ -1735,6 +1760,17 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
 Model::~Model() = default;
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
+void Model::bind_glp(const std::string& path, const std::string& model_name, float alpha_override, comm::Ring& ring) {
+  glp::bind(d_->glp, path, model_name, alpha_override, ring, d_->rank);
+}
+bool Model::glp_loaded() const { return d_->glp.loaded; }
+uint64_t Model::glp_profile_fp() const { return d_->glp.profile_fp; }
+const std::string& Model::glp_model_name() const { return d_->glp.model_name; }
+void Model::set_glp(int32_t profile) {
+  if (profile != 0 && !d_->glp.loaded) die("model: set_glp(%d) without bound GLP", profile);
+  d_->cur_glp = profile ? 1 : 0;
+}
+int32_t Model::glp_profile() const { return d_->cur_glp; }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }

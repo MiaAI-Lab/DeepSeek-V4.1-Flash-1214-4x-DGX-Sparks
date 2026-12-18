@@ -308,6 +308,9 @@ struct Args {
   bool snap_all = false;
   size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
+  std::string glp_path;
+  std::string glp_model = "deepseek-v4.1-flash-weightless";
+  float glp_alpha = NAN;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
   int spec_drafts = -1;  // blk7: -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
@@ -412,6 +415,9 @@ Args parse(int argc, char** argv) {
     else if (s == "--draft-bf16") a.draft_bf16 = true;
     else if (s == "--draft-head4") a.draft_head4 = true;
     else if (s == "--draft-markov8") a.draft_markov8 = true;
+    else if (s == "--glp") a.glp_path = val();
+    else if (s == "--glp-model") a.glp_model = val();
+    else if (s == "--glp-alpha") a.glp_alpha = (float)std::atof(val().c_str());
     else if (s == "--tree-probe") a.tree_probe = val();
     else if (s == "--tree-sib") a.tree_sib = std::atoi(val().c_str());
     else if (s == "--seq-list") a.seq_list = val();
@@ -657,6 +663,7 @@ int main(int argc, char** argv) {
   const dsw::LoadStats ls = wf.load(lo);
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
   m.bind(wf, ring);
+  if (!a.glp_path.empty()) m.bind_glp(a.glp_path, a.glp_model, a.glp_alpha, ring);
   if (ring2) m.bind_ring2(*ring2);
   // --draft-weights: another drafter's mtp.* (same shapes and formats) from its own rank file; embed and head
   // stay the model's. Drafts change the speed, never the tokens.

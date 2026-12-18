@@ -1279,9 +1279,10 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
 
 // ---- the spec step -------------------------------------------------------------------------------------
 
-cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
+cudaGraphExec_t Model::Impl::spec_graph(int ctx, int glp_on) {
   Spec& sp = *spec;
-  const auto it = sp.graphs.find(ctx);
+  const int gkey = (glp_on && glp.loaded) ? 1 : 0;
+  const auto it = sp.graphs.find(std::make_pair(ctx, gkey));
   if (it != sp.graphs.end()) return it->second;
   const clock_t t0 = clock();
   size_t free0 = 0, free1 = 0, total = 0;
@@ -1315,11 +1316,13 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
   mh_on = true;
+  glp_capture_on = gkey != 0;
   for (int i = 0; i < kBodies; ++i) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
     forward_body(i + 1, ctx, 0, nullptr, 0);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
+  glp_capture_on = false;
   mh_on = false;
   // LM head switch: 0..kBodies-1 plain head, kBodies..2*kBodies-1 certified head
   cudaGraphNodeParams hp{};
@@ -1419,7 +1422,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
   CUDA_CHECK(cudaGraphDestroy(g));
-  sp.graphs.emplace(ctx, e);
+  sp.graphs.emplace(std::make_pair(ctx, gkey), e);
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   if (rank == 0 && !sp.quiet)
     std::printf("spec: the step graph of context %d (%zu nodes in its bodies) in %.2f s (CPU), %.1f MiB of device "
@@ -1507,6 +1510,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head_deps.data(), nullptr, head_deps.size(), &cp));
   mh_on = true;
+  glp_capture_on = glp.loaded;
   for (int b = 0; b < pb + xbodies; ++b) {
     const int R = b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
@@ -1522,6 +1526,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     g_xbody = false, g_ctail = false;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
+  glp_capture_on = false;
   mh_on = false;
   size_t nodes = 0;
   if (xbodies && rank == 0 && gmap.empty()) {
@@ -1839,8 +1844,12 @@ void Model::Impl::spec_graphs() {
   size_t free0 = 0, free1 = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   spec->quiet = true;
-  for (int p = 0; p < opt.max_ctx; p += kCtxBucket) spec_graph(scan_ctx(p));
-  spec_graph(scan_ctx(opt.max_ctx - 1));
+  for (int p = 0; p < opt.max_ctx; p += kCtxBucket) spec_graph(scan_ctx(p), 0);
+  spec_graph(scan_ctx(opt.max_ctx - 1), 0);
+  if (glp.loaded) {
+    for (int p = 0; p < opt.max_ctx; p += kCtxBucket) spec_graph(scan_ctx(p), 1);
+    spec_graph(scan_ctx(opt.max_ctx - 1), 1);
+  }
   spec->quiet = false;
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   if (rank == 0)
@@ -1909,7 +1918,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
     engram_prepare(pos0, R, seq);
   }
-  const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
+  const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last), (cur_glp && glp.loaded) ? 1 : 0);
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
@@ -1935,7 +1944,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
     late.on = true, late.any = true, late.batch = false;
     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
   }
-  const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)));
+  const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)), (cur_glp && glp.loaded) ? 1 : 0);
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
@@ -1949,6 +1958,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
 void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
   spec_fill(in, mode, b.cfg);
   in.sbatch = 1;
+  int any_glp = 0;
   for (int k = 0; k < ops::kMaxSess; ++k) {
     const bool has = k < b.n;
     in.sess_on[k] = has && b.on[k] ? 1 : 0;
@@ -1956,7 +1966,11 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     in.scap[k] = has ? std::max(0, std::min(dspark::draft_rows_batch(), b.cap[k])) : 0;  // blk7: a batch pass's rows
     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
     in.sthresh[k] = has ? b.thresh[k] : 0.f;
+    const int32_t g = (has && b.glp[k] && glp.loaded) ? 1 : 0;
+    in.sess_glp[k] = g;
+    if (in.sess_on[k] && g) any_glp = 1;
   }
+  in.glp_any = any_glp;
   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
   static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
   in.wsmin = wsmin;
@@ -2035,13 +2049,14 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
       in.pos[R] = b.pos0[k] + j;
       in.slot[R] = unit_of[b.slot[k]];
       in.sess[R] = k;
+      in.glp[R] = (b.glp[k] && glp.loaded) ? 1 : 0;
       pos_last = std::max(pos_last, in.pos[R]);
       ++R;
     }
   }
   for (int r = R; r < kMaxRows; ++r) {  // replicate last real row (matching wide-bucket padding)
     in.tokens[r] = in.tokens[R - 1];
-    in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
+    in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1], in.glp[r] = in.glp[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = R;

@@ -132,6 +132,8 @@ struct Cmd {
   // being the prompt's; hist_hash: copy_hist_hash of the pos0 tokens below them (a rank that holds others dies)
   int32_t delta = 0;
   uint64_t hist_hash = 0;
+  // GLP steering profile (0 = stock, 1 = GLP) for single-session commands
+  int32_t glp = 0;
 };
 
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
@@ -227,6 +229,7 @@ struct BatchEntry {
   // and retained draft prefix at [1..resume_rows-1].
   int32_t resume_rows = 0;
   int32_t resume_tokens[model::ops::kSessTok] = {};
+  int32_t glp = 0;  // 0 = stock, 1 = GLP steered
 };
 constexpr uint32_t kCtlCancel = 1u;
 constexpr uint32_t kCtlPause = 1u << 31;

@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "model/glp.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -182,10 +184,13 @@ struct Model::Impl {
   cudaEvent_t ev_pf[5];    // the last prefill chunk: begin, layers 0-19 done, replay done, head done, end
   cudaEvent_t ev_mark[4];  // Model::mark
 
-  // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
+  // captured steps: one graph per (rows, context bucket, glp_on), captured on first use (up to kMaxRows rows: a row
   // count never used costs nothing); a row count runs eagerly once first
-  std::map<std::pair<int, int>, cudaGraphExec_t> graphs;
-  bool warm[kMaxRows + 1] = {};
+  std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;
+  bool warm[kMaxRows + 1][2] = {};
+  glp::State glp;
+  int32_t cur_glp = 0;        // single-session active profile (0 = stock, 1 = GLP)
+  bool glp_capture_on = false; // true while executing/capturing GLP steering kernels in forward_body
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
   cudaStream_t sa = nullptr, sb = nullptr;
   cudaEvent_t ev_fork, ev_join[2];
@@ -326,7 +331,7 @@ struct Model::Impl {
   void forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   void forward_head(int R, bool use_cert, uint32_t flags, Sink* sink, int pos0);
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
-  cudaGraphExec_t graph(int R, int ctx);  // captured on first use
+  cudaGraphExec_t graph(int R, int ctx, int glp_on);  // captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
   uint64_t launch_batch(const Batch& b);
   void engram_late_batch(const int32_t* tokens);
@@ -405,7 +410,7 @@ struct Model::Impl {
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.
   void spec_prefill_hidden(int L, int a, int M, const std::vector<int>& snaps);
   void spec_prefill_accept(int a, int M, int handle, const std::vector<int>& snaps, bool ced, bool sampled);
-  cudaGraphExec_t spec_graph(int ctx);
+  cudaGraphExec_t spec_graph(int ctx, int glp_on = 0);
   void spec_graphs();
   void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c);
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify = false);

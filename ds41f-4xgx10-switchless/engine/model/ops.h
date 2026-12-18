@@ -109,6 +109,10 @@ struct StepIn {
   uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
   uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
   uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
+  // GLP per-row steering profile (0 = stock, 1 = GLP steered)
+  int32_t glp[kMaxRows];
+  int32_t sess_glp[kMaxSess];
+  int32_t glp_any;
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
@@ -237,7 +241,8 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // before its norm, yraw = attn::hc_pre(stream, pre) without norm_w, and sub itself. Bit-identical to
 // the separate kernels.
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
-                  const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+                  const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
+                  const int32_t* glp_row = nullptr, bool sub_only_glp = false);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and

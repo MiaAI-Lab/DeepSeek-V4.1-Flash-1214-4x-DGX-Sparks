@@ -24,6 +24,7 @@ const MIN_SHARED: usize = 64;
 const PROMPT_SLACK: usize = 16;
 
 struct Session {
+    profile: u64,
     text: String,
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
@@ -103,7 +104,7 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-const TABLE_MAGIC: &[u8; 8] = b"DSFT0002";
+const TABLE_MAGIC: &[u8; 8] = b"DSFT0003";
 
 /// The byte end of every id, and the whole length, with each image span charged once, at its FIRST
 /// id: `ids` spell `text` with ONE placeholder per span, so every row of a span records the
@@ -244,7 +245,7 @@ impl SessionTable {
                 continue;
             }
             n += 1;
-            for v in [id, s.last_used, s.t_used, s.prompt_len as u64, s.text.len() as u64] {
+            for v in [id, s.profile, s.last_used, s.t_used, s.prompt_len as u64, s.text.len() as u64] {
                 body.extend(v.to_le_bytes());
             }
             body.extend(s.text.as_bytes());
@@ -324,7 +325,8 @@ impl SessionTable {
         let mut r = Bytes { b: body, at: 0 };
         let mut got = HashMap::new();
         for _ in 0..n {
-            let (id, last_used, t_used, prompt_len, text_len) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()? as usize);
+            let (id, profile, last_used, t_used, prompt_len, text_len) =
+                (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()? as usize);
             let text = r.take(text_len)?;
             let n_ids = r.u64()? as usize;
             let raw = r.take(n_ids.checked_mul(4).ok_or("a bad count")?)?;
@@ -356,7 +358,7 @@ impl SessionTable {
             if at != text.len() || !spells(&ids, &spans, tok, text.as_bytes()) {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, spans, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { profile, text: text.to_string(), ids, ends, spans, prompt_len, busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -378,7 +380,11 @@ impl SessionTable {
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
     /// `finish`, `abandon` or `unplan`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
-        self.plan_inner(text, tok, threads, None)
+        self.plan_with(0, text, tok, threads)
+    }
+
+    pub fn plan_with(&mut self, profile: u64, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_inner(profile, text, tok, threads, None)
     }
 
     /// The same for a prompt with images (docs/vision.md): `ids` is the prompt with every placeholder
@@ -386,11 +392,23 @@ impl SessionTable {
     /// bytes). A prefix is reused only when the images inside it are the same images, because the ids
     /// of two images of one size are identical and the text table cannot tell them apart on its own.
     pub fn plan_images(&mut self, text: &str, tok: &Tokenizer, spans: &[(u32, u32, u64)], ids: &[u32]) -> (Plan, Vec<u64>) {
-        self.plan_inner(text, tok, 1, Some((spans, ids)))
+        self.plan_images_with(0, text, tok, spans, ids)
+    }
+
+    pub fn plan_images_with(
+        &mut self,
+        profile: u64,
+        text: &str,
+        tok: &Tokenizer,
+        spans: &[(u32, u32, u64)],
+        ids: &[u32],
+    ) -> (Plan, Vec<u64>) {
+        self.plan_inner(profile, text, tok, 1, Some((spans, ids)))
     }
 
     fn plan_inner(
         &mut self,
+        profile: u64,
         text: &str,
         tok: &Tokenizer,
         threads: usize,
@@ -401,6 +419,9 @@ impl SessionTable {
         // continuation, then most recently used session, then stable session ID.
         let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
+            if s.profile != profile {
+                continue;
+            }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
             if n == 0 {
                 continue;
@@ -481,6 +502,7 @@ impl SessionTable {
             *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
         }
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            profile,
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
@@ -501,9 +523,16 @@ impl SessionTable {
     /// template control tokens and literal text of the same spelling have different token IDs).
     /// Matches sessions by longest shared token-ID prefix so control vs. plain tokens never collide.
     pub fn plan_ids(&mut self, ids: Vec<u32>) -> (Plan, Vec<u64>) {
+        self.plan_ids_with(0, ids)
+    }
+
+    pub fn plan_ids_with(&mut self, profile: u64, ids: Vec<u32>) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
+            if s.profile != profile {
+                continue;
+            }
             let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
             if common == 0 {
                 continue;
@@ -539,6 +568,7 @@ impl SessionTable {
             *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
         }
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            profile,
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
@@ -670,6 +700,7 @@ mod tests {
             t.sessions.insert(
                 id,
                 Session {
+                    profile: 0,
                     text: format!("session-{id}"),
                     ids: vec![1, 2, 3],
                     ends: vec![1, 2, 3],
@@ -684,7 +715,7 @@ mod tests {
         // Forking from the oldest session (id=1) into new session id=4 must evict id=2, never id=1.
         t.sessions.insert(
             4,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0 },
+            Session { profile: 0, text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0 },
         );
         let released = t.evict(4, 1);
         assert_eq!(released, vec![2], "oldest unprotected victim is evicted, fork base is preserved");
@@ -695,7 +726,7 @@ mod tests {
         *t.fork_pins.entry(1).or_insert(0) += 1;
         t.sessions.insert(
             5,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0 },
+            Session { profile: 0, text: String::new(), ids: Vec::new(), ends: Vec::new(), spans: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0 },
         );
         let released2 = t.evict(5, 0);
         assert_eq!(released2, vec![3], "pinned fork parent must not be evicted by concurrent plan");
@@ -711,7 +742,7 @@ mod tests {
         let held: Vec<u32> = (0..100).collect();
         t.sessions.insert(
             7,
-            Session { text: "x".repeat(100), ids: held.clone(), ends: (1..=100).collect(), spans: Vec::new(), prompt_len: 90, busy: false, last_used: 1, t_used: 0 },
+            Session { profile: 0, text: "x".repeat(100), ids: held.clone(), ends: (1..=100).collect(), spans: Vec::new(), prompt_len: 90, busy: false, last_used: 1, t_used: 0 },
         );
         let next: Vec<u32> = (0..120).collect();
         // the conversation's next turn continues its session in place; its client leaves before SUBMIT
