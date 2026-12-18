@@ -1,0 +1,3 @@
+engine/build*/
+*.dsw
+*.log
