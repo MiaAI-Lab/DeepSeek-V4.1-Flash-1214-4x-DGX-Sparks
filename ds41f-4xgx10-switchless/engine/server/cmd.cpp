@@ -98,6 +98,7 @@ void apply_state(model::Model& m, const StateOp& o) {
 
 void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
+  if (m.glp_loaded() || c.glp != 0) m.set_glp(c.glp);
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
     pin.push_back(c.ops[i].h);
@@ -492,6 +493,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       std::copy(cc.stop, cc.stop + kMaxStop, x.stop);
       x.sp = cc.sp;
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
+      x.glp = cc.glp;
       Cmd cb = cc;
       cb.n = 1, cb.flags = 0;
       int i = 0;
@@ -680,7 +682,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
         m.state_snap(e[k].handle, pos);
       }
       b.tokens[r] = j == 0 ? e[k].token : -1 - last_row[k];  // the step before holds its row
-      b.pos[r] = pos, b.slot[r] = e[k].slot, b.sess[r] = r, b.sp[r] = e[k].sp;
+      b.pos[r] = pos, b.slot[r] = e[k].slot, b.sess[r] = r, b.sp[r] = e[k].sp, b.glp[r] = e[k].glp;
       s.ent[r] = k;
       last_row[k] = r;
       ++launched[k];
@@ -794,6 +796,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
         b.pos[r] = e[k].pos0 + fed[k] + i;
         b.slot[r] = e[k].slot;
         b.sess[r] = s;
+        b.glp[r] = e[k].glp;
         ent[r] = k;
       }
       fed[k] += rows;
@@ -1005,7 +1008,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
-      b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
+      b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k], b.glp[k] = e[k].glp;
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       if (given && any_resume) {
         b.verify = true;

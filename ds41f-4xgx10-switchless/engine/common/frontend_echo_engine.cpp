@@ -78,7 +78,8 @@ bool done(int fd, uint64_t req_id, fe::DoneReason reason, uint32_t prompt, uint3
 void serve(int fd) {
   const std::string name = "echo";
   fe::HelloEngine hello{fe::kVersion, 1 << 20, 129280, kEos, 16, uint32_t(name.size())};
-  if (!Out(fe::kHelloEngine).add(&hello).add(name.data(), name.size()).send(fd)) return;
+  const uint32_t n_prof = 0;
+  if (!Out(fe::kHelloEngine).add(&hello).add(name.data(), name.size()).add(&n_prof).send(fd)) return;
   for (;;) {
     fe::FrameHeader h;
     if (!read_all(fd, &h, sizeof h) || h.size > kMaxFrame) return;

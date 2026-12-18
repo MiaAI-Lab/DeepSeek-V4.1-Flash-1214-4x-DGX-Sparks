@@ -96,6 +96,7 @@ struct Prefill {
   bool sl_replay = false;
   int sl_slot = -1;
   int sl_handle = -1;
+  int32_t sl_glp = 0;
   int sl_a = 0, sl_M = 0;
   int sl_next_L = 0;
   int sl_set = -1;

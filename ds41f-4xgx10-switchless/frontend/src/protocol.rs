@@ -4,7 +4,7 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
@@ -29,6 +29,8 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// GLP steering profile (version 2): u32 profile_id + u64 profile_fp follow prompt[] (and prediction[])
+pub const FLAG_PROFILE: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -73,6 +75,9 @@ pub struct Submit {
     pub images: Option<Vec<u8>>,
     /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
     pub prediction: Vec<u32>,
+    /// GLP steering profile (0 = stock, 1 = GLP) and its rank-independent fingerprint
+    pub profile_id: u32,
+    pub profile_fp: u64,
 }
 
 impl Submit {
@@ -99,6 +104,13 @@ impl Submit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineProfile {
+    pub id: u32,
+    pub fingerprint: u64,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HelloEngine {
     pub version: u32,
@@ -107,6 +119,7 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    pub profiles: Vec<EngineProfile>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,7 +206,13 @@ impl Frame {
                 let mut w = W::new(T_SUBMIT);
                 // the whole frame at once: growing by doubling would hold up to twice an image part
                 let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
-                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
+                let prof_bytes = if s.flags & FLAG_PROFILE != 0 { 12 } else { 0 };
+                w.0.reserve_exact(
+                    SUBMIT_FIXED
+                        + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize)
+                        + prof_bytes
+                        + s.images.as_ref().map_or(0, Vec::len),
+                );
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
@@ -201,6 +220,9 @@ impl Frame {
                 w.u32s(&s.stop_ids).u32s(&s.prompt);
                 if npred > 0 {
                     w.u32s(&s.prediction);
+                }
+                if s.flags & FLAG_PROFILE != 0 {
+                    w.u32(s.profile_id).u64(s.profile_fp);
                 }
                 if let Some(img) = &s.images {
                     w.0.extend_from_slice(img);
@@ -222,6 +244,11 @@ impl Frame {
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
+                w.u32(h.profiles.len() as u32);
+                for pr in &h.profiles {
+                    w.u32(pr.id).u32(pr.name.len() as u32).u64(pr.fingerprint);
+                    w.0.extend_from_slice(pr.name.as_bytes());
+                }
                 w.finish()
             }
             Frame::Tokens(t) => {
@@ -278,6 +305,11 @@ impl Frame {
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
+                let (profile_id, profile_fp) = if flags & FLAG_PROFILE != 0 {
+                    (r.u32()?, r.u64()?)
+                } else {
+                    (0, 0)
+                };
                 // vision: the image part, taken only when it is laid out as rank 0 requires it
                 // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
                 let images = if flags & FLAG_IMAGES != 0 {
@@ -317,6 +349,8 @@ impl Frame {
                     prompt,
                     images,
                     prediction,
+                    profile_id,
+                    profile_fp,
                 })
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
@@ -329,7 +363,16 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                let n_prof = r.u32()? as usize;
+                let mut profiles = Vec::with_capacity(n_prof.min(16));
+                for _ in 0..n_prof {
+                    let id = r.u32()?;
+                    let pn = r.u32()? as usize;
+                    let fingerprint = r.u64()?;
+                    let pname = String::from_utf8_lossy(r.bytes(pn)?).into_owned();
+                    profiles.push(EngineProfile { id, fingerprint, name: pname });
+                }
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, profiles })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -438,6 +481,8 @@ mod tests {
             prompt: vec![5; 1000],
             images: Some(img.clone()),
             prediction: Vec::new(),
+            profile_id: 0,
+            profile_fp: 0,
         };
         let b = Frame::Submit(s).encode();
         let want = 8 + SUBMIT_FIXED + 4 * 2 + 4 * 1000 + img.len();
@@ -474,6 +519,8 @@ mod tests {
             prompt,
             images: Some(part.clone()),
             prediction: Vec::new(),
+            profile_id: 0,
+            profile_fp: 0,
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
@@ -516,6 +563,8 @@ mod tests {
             prompt: vec![0, 10, 20],
             images: None,
             prediction: Vec::new(),
+            profile_id: 0,
+            profile_fp: 0,
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(b.len(), 8 + 72 + 4 + 12); // header, SubmitHeader, stop id, prompt

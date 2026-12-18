@@ -57,7 +57,7 @@ struct Sink;
 // routed experts; the tokens must then be given).
 struct Batch {
   int R = 0, nsess = 0;
-  int32_t tokens[kMaxRows] = {}, pos[kMaxRows] = {}, slot[kMaxRows] = {}, sess[kMaxRows] = {};
+  int32_t tokens[kMaxRows] = {}, pos[kMaxRows] = {}, slot[kMaxRows] = {}, sess[kMaxRows] = {}, glp[kMaxRows] = {};
   Sampling sp[ops::kMaxSess];
   uint32_t flags = 0;
   Sink* sink = nullptr;
@@ -87,7 +87,7 @@ struct SpecCfg {
 struct SpecBatch {
   int n = 0;
   int32_t on[ops::kMaxSess] = {}, slot[ops::kMaxSess] = {}, token[ops::kMaxSess] = {}, pos0[ops::kMaxSess] = {};
-  int32_t cap[ops::kMaxSess] = {}, pos_end[ops::kMaxSess] = {};
+  int32_t cap[ops::kMaxSess] = {}, pos_end[ops::kMaxSess] = {}, glp[ops::kMaxSess] = {};
   float thresh[ops::kMaxSess] = {};
   Sampling sp[ops::kMaxSess];
   SpecCfg cfg;
@@ -187,6 +187,12 @@ class Model {
   // Binds the loaded weights: re-lays a version-1 file into the kernels' layouts (tile_fp8 / tile_fp4)
   // and all-gathers the mHC projections. Collective: every rank calls it.
   void bind(dsw::WeightFile& wf, comm::Ring& ring);
+  void bind_glp(const std::string& path, const std::string& model_name, float alpha_override, comm::Ring& ring);
+  bool glp_loaded() const;
+  uint64_t glp_profile_fp() const;
+  const std::string& glp_model_name() const;
+  void set_glp(int32_t profile);
+  int32_t glp_profile() const;
   void bind_ring2(comm::Ring& ring);  // --wave-probe
   // The vocab head coded in place (dsk::bf16x_encode: each tile of 8 rows x 32 values with its exponents as
   // 4-bit offsets, 3/4 of the bytes; checked against the head before it replaces it): every reader of the

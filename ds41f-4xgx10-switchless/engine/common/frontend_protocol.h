@@ -7,7 +7,7 @@
 
 namespace fe {
 
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr const char* kDefaultSocket = "/tmp/dsgb10-engine.sock";
 
 enum MsgType : uint16_t {
@@ -44,7 +44,25 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // GLP steering profile (version 2): SubmitProfile (12 bytes: uint32 profile_id, uint64 profile_fp) follows
+  // prompt[] (and prediction[] if kFlagPrediction), before images (if kFlagImages).
+  kFlagProfile = 32,
 };
+
+struct SubmitProfile {
+  uint32_t profile_id;
+  uint64_t profile_fp;
+} __attribute__((packed));
+static_assert(sizeof(SubmitProfile) == 12);
+
+// Advertised after HelloEngine::name[name_len]: uint32 n_profiles, then n_profiles entries of
+// EngineProfileHeader followed by char name[name_len].
+struct EngineProfileHeader {
+  uint32_t id;
+  uint32_t name_len;
+  uint64_t fingerprint;
+};
+static_assert(sizeof(EngineProfileHeader) == 16);
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
 // its rows (the encoder's: IMAGE_START, the aligner rows with IMAGE_NEW_LINE after each grid row,

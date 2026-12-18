@@ -28,7 +28,7 @@ struct Spec {
   ops::SpecState* ss = nullptr;  // device [kMaxSess]: [0] the one-session step's; a batch step's entry k's is [k]
   // a spec step per context bucket: spec_in, a switch over the row count (body R - 1: R rows), then the
   // sampling with the verdicts, accept, draft and spec_next
-  std::map<int, cudaGraphExec_t> graphs;
+  std::map<std::pair<int, int>, cudaGraphExec_t> graphs;
   bool quiet = false;  // spec_graphs: one line for them all
   size_t nodes = 0;    // in the last graph's bodies
   // B3 (docs/batching.md): the batch spec step per context bucket, drafts across sessions: spec_in_batch

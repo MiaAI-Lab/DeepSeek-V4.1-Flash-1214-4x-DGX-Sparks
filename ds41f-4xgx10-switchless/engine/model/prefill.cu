@@ -865,8 +865,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           }
           if (!fuse_s4) dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
           if (prof) pev_rec(4, st);
-          if (!ab_ffn_on(M, Q, ch.cap))
+          if (!ab_ffn_on(M, Q, ch.cap)) {
+            if (cur_glp && glp.has_layer(L) && glp.mean_streams)
+              glp::steer_sub(p.sub, n, glp.dir(L), glp.alpha_d, nullptr, st, false);
             boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+          }
         }
       } else {
         for (int k = 0; k < kRanks; ++k) {
@@ -882,8 +885,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         }
         dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
         if (prof) pev_rec(4, st);
-        if (!ab_ffn_on(M, Q, ch.cap))
+        if (!ab_ffn_on(M, Q, ch.cap)) {
+          if (cur_glp && glp.has_layer(L) && glp.mean_streams)
+            glp::steer_sub(p.sub, n, glp.dir(L), glp.alpha_d, nullptr, st, false);
           boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+        }
       }
     }
     rs_join(p, st);
@@ -932,8 +938,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     for (int k = 0; k < kRanks; ++k)
       if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
     dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
-    if (!ab_ffn_on(M, Q, ch.cap))
+    if (!ab_ffn_on(M, Q, ch.cap)) {
+      if (cur_glp && glp.has_layer(L) && glp.mean_streams)
+        glp::steer_sub(p.sub, n, glp.dir(L), glp.alpha_d, nullptr, st, false);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   }
 }
 
@@ -981,6 +990,8 @@ void Model::Impl::ffn_p(int L, int M) {
       b.pre_out = p.pm + (size_t)off * 4;
       b.post_out = p.f_post + (size_t)off * 4;
       b.comb_out = p.f_comb + (size_t)off * 16;
+      if (cur_glp && glp.has_layer(L) && glp.mean_streams)
+        glp::steer_sub(p.sub + (size_t)off * kDim, Qh, glp.dir(L), glp.alpha_d, nullptr, st, false);
       dsk::hc_boundary_p(b, Qh, st);
       dsk::gemm_bf16_p(p.y + (size_t)off * kDim, Qh, w.gate, kExperts, kDim, p.gl + (size_t)off * kExperts, st);
       int* ridx_h = p.ridx + (size_t)h * Mh * kTopK;
@@ -1086,8 +1097,14 @@ void Model::Impl::ffn_p(int L, int M) {
       p.e_ag_prepped = L + 1;
     }
     const int nL = L + 1 < kLayers && !next_engram ? L + 1 : -1;
-    boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
-               p.a_comb);
+    if (cur_glp && glp.has_layer(L)) {
+      glp::hc_post_steer(p.sub, p.mid, p.f_post, p.f_comb, p.x, n, glp.dir(L), glp.alpha_d, glp.mean_streams, st);
+      if (nL >= 0 || L + 1 == kLayers)
+        boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, nL, 0, p.a_pre, p.a_post, p.a_comb);
+    } else {
+      boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
+                 p.a_comb);
+    }
     if (prof) {
       pev_rec(10, st);
       CUDA_CHECK(cudaEventSynchronize(g_pev[10]));
@@ -1200,8 +1217,14 @@ void Model::Impl::ffn_p(int L, int M) {
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
-  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
-             p.a_comb);
+  if (cur_glp && glp.has_layer(L)) {
+    glp::hc_post_steer(p.sub, p.mid, p.f_post, p.f_comb, p.x, n, glp.dir(L), glp.alpha_d, glp.mean_streams, st);
+    if (nL >= 0 || L + 1 == kLayers)
+      boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, nL, 0, p.a_pre, p.a_post, p.a_comb);
+  } else {
+    boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
+               p.a_comb);
+  }
   if (prof) {
     pev_rec(9, st);
     CUDA_CHECK(cudaEventSynchronize(g_pev[9]));
@@ -1363,6 +1386,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       p.sl_replay = false;
       p.sl_slot = cur_slot;
       p.sl_handle = handle;
+      p.sl_glp = cur_glp;
       p.sl_a = a;
       p.sl_M = M;
       p.sl_next_L = l1;
@@ -1371,7 +1395,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     }
   } else {
     if (!p.sl_active || p.sl_replay || p.sl_ced != ced || p.sl_slot != cur_slot || p.sl_handle != handle ||
-        p.sl_a != a || p.sl_M != M || p.sl_next_L != l0) {
+        p.sl_glp != cur_glp || p.sl_a != a || p.sl_M != M || p.sl_next_L != l0) {
       die("model: prefill resume mismatch active=%d rep=%d ced=%d/%d slot=%d/%d h=%d/%d a=%d/%d M=%d/%d L=%d/%d",
           (int)p.sl_active, (int)p.sl_replay, (int)p.sl_ced, (int)ced, p.sl_slot, cur_slot, p.sl_handle, handle,
           p.sl_a, a, p.sl_M, M, p.sl_next_L, l0);
@@ -1502,6 +1526,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
       p.sl_replay = true;
       p.sl_slot = cur_slot;
       p.sl_handle = handle;
+      p.sl_glp = cur_glp;
       p.sl_a = P;
       p.sl_M = kReplay;
       p.sl_next_L = l1;
@@ -1509,8 +1534,8 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
       p.sl_snaps = at_end;
     }
   } else {
-    if (!p.sl_active || !p.sl_replay || p.sl_slot != cur_slot || p.sl_handle != handle || p.sl_a != P ||
-        p.sl_next_L != l0) {
+    if (!p.sl_active || !p.sl_replay || p.sl_slot != cur_slot || p.sl_handle != handle || p.sl_glp != cur_glp ||
+        p.sl_a != P || p.sl_next_L != l0) {
       die("model: ced_replay resume mismatch active=%d rep=%d slot=%d/%d h=%d/%d P=%d/%d L=%d/%d",
           (int)p.sl_active, (int)p.sl_replay, p.sl_slot, cur_slot, p.sl_handle, handle, p.sl_a, P, p.sl_next_L, l0);
     }
