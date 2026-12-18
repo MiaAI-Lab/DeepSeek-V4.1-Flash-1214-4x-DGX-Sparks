@@ -1922,6 +1922,14 @@ int verified_publish() {
   }();
   return m;
 }
+int pf_scratch() {
+  static const int m = [] {
+    const int v = parse_strict_int_env("DSGB10_PF_SCRATCH", 0);
+    if (v != 0 && v != 1) die("DSGB10_PF_SCRATCH=%d: expected 0 or 1", v);
+    return v;
+  }();
+  return m;
+}
 
 RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   RankConfig c{};
@@ -1947,6 +1955,7 @@ RankConfig rank_config(uint32_t channel_cap, int32_t wide_rows) {
   c.channel_cap = channel_cap;
   c.pf_segment = pf_segment();
   c.verified_publish = verified_publish();
+  c.pf_scratch = pf_scratch();
   return c;
 }
 

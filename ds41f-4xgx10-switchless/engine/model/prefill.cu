@@ -36,6 +36,7 @@
 #include "kernels/prefill_attn.h"
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
+#include "model/scratch_arena.h"
 #include "model/state.h"
 
 namespace model {
@@ -66,49 +67,98 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.f_comb = dalloc<float>((size_t)Q * kHc * kHc);
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
-  p.wpf = dalloc<float>((size_t)Q * kIdxHeads);
-  p.wpf_all = dalloc<float>((size_t)M4 * kIdxHeads);
-  p.wpf_s = dalloc<float>((size_t)Q * kIdxHeads);
-  p.iq = dalloc<bf16>((size_t)Q * kIdxQ);
-  p.part = dalloc<bf16>((size_t)M4 * kDim);
-  p.qa = dalloc<bf16>((size_t)M4 * kQLora);
-  p.kvx = dalloc<bf16>((size_t)M4 * kHead);
-  p.qr = dalloc<bf16>((size_t)M * kQLora);
-  p.q = dalloc<bf16>((size_t)M * kQ);
-  p.o = dalloc<bf16>((size_t)M * kQ);
-  p.ckvf = dalloc<float>((size_t)M4 * kHead);
-  p.cscf = dalloc<float>((size_t)M4 * kHead);
   p.rwts = dalloc<float>((size_t)M4 * kTopK);
   p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
   p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
-  p.qq = dalloc<uint8_t>((size_t)M4 * kQLora);
-  p.qs = dalloc<uint8_t>((size_t)M4 * kQLora / 32);
-  p.qq_s = dalloc<uint8_t>((size_t)Q * kQLora);
-  p.qs_s = dalloc<uint8_t>((size_t)Q * kQLora / 32);
-  p.oq = dalloc<uint8_t>((size_t)M * kOPart);
-  p.os = dalloc<uint8_t>((size_t)M * kOPart / 32);
-  p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
-  p.osa = dalloc<uint8_t>((size_t)M4 * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
-  p.lin_kv = dalloc<uint8_t>((size_t)(M4 + 127) * kHead);
-  p.lin_sc = dalloc<uint8_t>((size_t)(M4 + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
-  p.pos_s = dalloc<int>(Q);
   p.ridx = dalloc<int>((size_t)M4 * kTopK);
   p.counters = dalloc<int>(Q);
-  p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
-  for (auto& t : p.topk) t = dalloc<int>((size_t)M4 * kIdxTopk);
   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
-  p.keys = dalloc<uint16_t>(std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
-  p.bkeys = dalloc<uint16_t>((size_t)kIdxBatch * kstride / 8);
-  p.iqf = dalloc<uint8_t>((size_t)Q * kIdxHeads * 64);
-  p.iqsc = dalloc<uint32_t>((size_t)Q * kIdxHeads);
-  p.iqw = dalloc<float>((size_t)Q * kIdxHeads);
-  p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
-  p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
-  p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
+  // Wave probes overlap two layers' attention and FFN concurrently, so keep buffers separate.
+  const bool scratch_reuse = pf_scratch() != 0 && opt.wave_probe == 0;
+  const size_t topk_elems = (size_t)M4 * kIdxTopk;
+  const size_t moe_bytes = dsk::moe_prefill_workspace_bytes(M, kExperts);
+  const auto bind_scratch = [&](ScratchArena& arena) {
+    auto bind = [&]<class T>(T*& ptr, size_t count) { arena.bind(ptr, count, dalloc<T>); };
+    // Phase 1 (attention prep & window): live until WO completes on st and ring_copy joins.
+    bind(p.q, (size_t)M * kQ);
+    bind(p.qa, (size_t)M4 * kQLora);
+    bind(p.kvx, (size_t)M4 * kHead);
+    bind(p.qr, (size_t)M * kQLora);
+    bind(p.qq, (size_t)M4 * kQLora);
+    bind(p.qs, (size_t)M4 * kQLora / 32);
+    bind(p.ckvf, (size_t)M4 * kHead);
+    bind(p.cscf, (size_t)M4 * kHead);
+    bind(p.lin_kv, (size_t)(M4 + 127) * kHead);
+    bind(p.lin_sc, (size_t)(M4 + 127) * kHead / 32);
+
+    // Phase 2a (indexer): completes and joins st before attention writes O.
+    const size_t idx_mark = arena.mark();
+    bind(p.wpf, (size_t)Q * kIdxHeads);
+    bind(p.wpf_all, (size_t)M4 * kIdxHeads);
+    bind(p.wpf_s, (size_t)Q * kIdxHeads);
+    bind(p.iq, (size_t)Q * kIdxQ);
+    bind(p.qq_s, (size_t)Q * kQLora);
+    bind(p.qs_s, (size_t)Q * kQLora / 32);
+    bind(p.pos_s, (size_t)Q);
+    bind(p.iqf, (size_t)Q * kIdxHeads * 64);
+    bind(p.iqsc, (size_t)Q * kIdxHeads);
+    bind(p.iqw, (size_t)Q * kIdxHeads);
+    bind(p.keys, std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
+    bind(p.bkeys, (size_t)kIdxBatch * kstride / 8);
+    bind(p.topk_mine, (size_t)Q * kIdxTopk);
+    bind(p.topkey, (size_t)Q * kIdxTopk);
+    bind(p.poolkey, (size_t)Q * kPoolBlocks);
+    if (scratch_reuse) bind(p.topk_tmp, topk_elems);
+
+    // Phase 2b (attention output & WO projection): disjoint from indexer, joins before MoE.
+    arena.reset(idx_mark);
+    bind(p.o, (size_t)M * kQ);
+    bind(p.part, (size_t)M4 * kDim);
+    // alltoall_rows reads full padded quarters (4 * Q), even on a tail chunk.
+    bind(p.oq, (size_t)M4 * kOPart);
+    bind(p.os, (size_t)M4 * kOPart / 32);
+    bind(p.oqa, (size_t)M4 * kOPart);
+    bind(p.osa, (size_t)M4 * kOPart / 32);
+
+    // Phase 3 (Engram): runs on st after prior MoE joins and before attention prep.
+    arena.reset(0);
+    bind(p.e_xq, (size_t)Q * kEngramK);
+    bind(p.e_xs, (size_t)Q * kEngramK / 32);
+    bind(p.e_kv, (size_t)kRanks * Q * kEngramN);
+    bind(p.e_part, (size_t)kRanks * Q * kEngramPartBytes);
+
+    // Phase 4 (MoE workspace): dominates peak and aliases offset 0 once attention joins.
+    arena.reset(0);
+    bind(p.moe_ws, moe_bytes);
+  };
+  ScratchArena arena;
+  uint8_t* backing = nullptr;
+  if (scratch_reuse) {
+    // index_source(L) is monotonically non-decreasing across layers (and yields),
+    // so one live top-k slot suffices while index_p stages gathers in arena topk_tmp.
+    int* topk_live = dalloc<int>(topk_elems);
+    for (auto& t : p.topk) t = topk_live;
+    bind_scratch(arena);
+    backing = dalloc<uint8_t>(arena.peak);
+  } else {
+    for (auto& t : p.topk) t = dalloc<int>(topk_elems);
+    p.topk_tmp = p.topk[kIdxSlots - 1];
+  }
+  arena.begin_bind(backing);
+  bind_scratch(arena);
+  if (backing) {
+    // Baseline allocates kIdxSlots separate top-k buffers (with topk_tmp aliasing the last),
+    // whereas reuse allocates 1 live top-k buffer plus topk_tmp inside the arena.
+    const size_t topk_slot_bytes = ScratchArena::align(topk_elems * sizeof(int));
+    const size_t baseline_bytes = (arena.separate - topk_slot_bytes) + (size_t)kIdxSlots * topk_slot_bytes;
+    const size_t reused_bytes = arena.peak + topk_slot_bytes;
+    std::printf("rank %d: prefill scratch %zu bytes, saved %zu bytes for %d rows\n", rank, arena.peak,
+                baseline_bytes > reused_bytes ? baseline_bytes - reused_bytes : 0, M);
+  }
   {
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
@@ -129,10 +179,6 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.e_done = halloc<uint64_t>(4);
   p.e_wait = halloc<uint64_t>(4);
   p.e_gath = dalloc<uint8_t>(kRanks * seg);
-  p.e_xq = dalloc<uint8_t>((size_t)Q * kEngramK);
-  p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
-  p.e_kv = dalloc<bf16>((size_t)kRanks * Q * kEngramN);
-  p.e_part = dalloc<uint8_t>((size_t)kRanks * Q * kEngramPartBytes);
   p.e_usrc = dalloc<int>((size_t)Q);
   p.e_umap = dalloc<int>((size_t)Q);
   p.e_usrc_h = halloc<int>((size_t)2 * Q);
@@ -588,7 +634,7 @@ void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready, boo
       dsk::index_topk_p(q, p.pos_s, ns, ratio, ik, max_scan, idx_b, p.keys, kstride, kIdxTopk, p.topk_mine,
                         p.topkey, nullptr, kPoolBlocks, p.pool, p.poolkey, st, a + rank, kRanks);
     }
-    int* tmp = p.topk[kIdxSlots - 1];  // layer 36's slot is unused during L < 20 encoder chunks
+    int* tmp = p.topk_tmp;
     if (async_ag) {
       CUDA_CHECK(cudaEventRecord(p.ev_grp[0], st));
       CUDA_CHECK(cudaStreamWaitEvent(p.cs, p.ev_grp[0], 0));
