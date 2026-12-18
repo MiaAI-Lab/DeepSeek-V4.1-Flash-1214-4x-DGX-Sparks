@@ -17,6 +17,19 @@ constexpr bool can_interleave(int weave_ms, bool ced, bool owns_images) {
   return weave_ms > 0 && ced && !owns_images;
 }
 
+// End layer of a prefill slice starting at `begin`. Scales CED encoder slices down
+// as chunk rows grow so large mixed chunks (--weave-rows > 512) keep full GEMM
+// width without blowing decode ITL, while skipping layers in `no_yield_mask`
+// (Engram producer/consumer boundaries).
+constexpr int slice_end(bool ced, bool replay, int begin, int rows, int end_layer, uint64_t no_yield_mask) {
+  if (replay) return begin < 30 ? 30 : end_layer;
+  if (!ced) return std::min(end_layer, (begin / 10 + 1) * 10);
+  const int step = std::clamp(4096 / std::max(rows, 1), 1, 7);
+  int end = std::min(end_layer, begin + step);
+  while (end < end_layer && ((no_yield_mask >> end) & 1u)) ++end;
+  return end;
+}
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // A prompt read in progress, as the decisions see it.

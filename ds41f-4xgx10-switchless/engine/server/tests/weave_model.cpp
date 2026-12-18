@@ -314,7 +314,40 @@ static bool image_turns() {
          !can_interleave(100, false, false) && can_interleave(100, true, false);
 }
 
+static bool slice_boundaries() {
+  constexpr int kEncLayers = 20, kTotalLayers = 40;
+  constexpr uint64_t kEngramMask = (uint64_t(1) << 1) | (uint64_t(1) << 14);
+  for (int m = 1; m <= 16384; ++m) {
+    for (int mode = 0; mode < 3; ++mode) {
+      const bool ced = mode != 0, replay = mode == 2;
+      const int limit = (ced && !replay) ? kEncLayers : kTotalLayers;
+      int steps = 0;
+      for (int l = replay ? kEncLayers : 0; l < limit; ++steps) {
+        const int end = srv::weave::slice_end(ced, replay, l, m, limit, kEngramMask);
+        if (end <= l || end > limit || ((kEngramMask >> end) & 1u)) return false;
+        if (ced && !replay && m <= 512) {
+          const int expect = l < 7 ? 7 : (l < 15 ? 15 : kEncLayers);
+          if (end != expect) return false;
+        }
+        if (ced && !replay && m > 4096) {
+          if (end - l != (((kEngramMask >> (l + 1)) & 1u) ? 2 : 1)) return false;
+        }
+        l = end;
+      }
+      if (ced && !replay && m > 4096 && steps != kEncLayers - 2) return false;
+      if (ced && !replay && m <= 512 && steps != 3) return false;
+      if (!(ced && !replay) && steps != (replay ? 2 : 4)) return false;
+    }
+  }
+  // Consecutive forbidden layers advance past the whole run without exceeding end_layer.
+  constexpr uint64_t kConsec = (uint64_t(1) << 3) | (uint64_t(1) << 4) | (uint64_t(1) << 19);
+  if (srv::weave::slice_end(true, false, 2, 8192, kEncLayers, kConsec) != 5) return false;
+  if (srv::weave::slice_end(true, false, 18, 8192, kEncLayers, kConsec) != 20) return false;
+  return true;
+}
+
 int main() {
+  if (!slice_boundaries()) return std::printf("slice_boundaries failed\n"), 1;
   if (!image_turns()) return std::printf("image restart boundary failed\n"), 1;
   if (!turns()) return std::printf("turns: a turn cut into runs does not end at its tokens\n"), 1;
   if (!ced_boundaries()) return std::printf("ced_boundaries: CED chunking triggered pc.more or out-of-range rows\n"), 1;
