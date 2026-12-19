@@ -91,6 +91,8 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStSnap: m.state_snap(o.h, o.a); break;
     case kStSpill: m.state_spill(o.h); break;
     case kStUnspill: m.state_unspill(o.h); break;
+    case kStKvBind: m.bind_kv(o.h, o.a, o.b); break;
+    case kStKvMove: m.bind_kv(o.h, o.a, m.slot_ctx(o.h), o.b); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
     default: die("state: unknown operation %d", o.op);
   }
@@ -100,6 +102,7 @@ void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
+    if (c.ops[i].op == kStKvBind || c.ops[i].op == kStKvMove) continue;
     pin.push_back(c.ops[i].h);
     if (c.ops[i].op == kStCopySnaps) pin.push_back(c.ops[i].a);
   }
@@ -646,7 +649,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
 }
 
 std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
-                                 const OnBatch& on) {
+                                 const OnBatch& on, bool* retiring) {
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
   std::vector<BatchEnd> end(n);
@@ -660,7 +663,10 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     if (h > 0) pin.push_back(h);
   for (int k = 0; k < n; ++k) {
     if (e[k].handle >= 0) pin.push_back(e[k].handle);
-    if (!may_run(k, 0)) live[k] = 0, end[k].why = e[k].max_new < 1 ? kEndLength : kEndContext;
+    if (!may_run(k, 0)) {
+      live[k] = 0, end[k].why = e[k].max_new < 1 ? kEndLength : kEndContext;
+      if (retiring) *retiring = true;
+    }
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
   struct Step {
@@ -698,6 +704,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
   };
   // entry k ends with why after its sample tok_{sampled}: its row in the step queued, if any, still runs
   auto stop = [&](int k, uint32_t why) {
+    if (retiring && why != kEndPause) *retiring = true;
     end[k].why = why;
     if (launched[k] > end[k].sampled) ending[k] = 1;
     else live[k] = 0, end[k].fed = launched[k];
@@ -820,7 +827,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo,
-                                       const OnBatchFlush& on_flush, const OnBatchEarly& on_early) {
+                                       const OnBatchFlush& on_flush, const OnBatchEarly& on_early, bool* retiring) {
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -883,7 +890,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     run_rows[k] = rr;
     next_snap[k] = x.snap_every > 0 ? (x.pos0 / x.snap_every + 1) * x.snap_every : INT32_MAX;
     if (x.handle >= 0) pin.push_back(x.handle);
-    if (x.max_new < 1 || x.pos0 >= x.limit) live[k] = 0, d.why = x.max_new < 1 ? kEndLength : kEndContext;
+    if (x.max_new < 1 || x.pos0 >= x.limit) {
+      live[k] = 0, d.why = x.max_new < 1 ? kEndLength : kEndContext;
+      if (retiring) *retiring = true;
+    }
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
   // entry k's window snapshots up to kv_end (positions below it hold its history's KV; the ring holds
@@ -1296,6 +1306,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         snaps(k, H[k]);
         continue;
       }
+      if (retiring && d.why != kEndPause) *retiring = true;
       ending[k] = 1;
       if (!q.empty() && q.front().on[k]) {  // its rows in the step queued still run: the KV of its last token too
         pend[k] = 1;

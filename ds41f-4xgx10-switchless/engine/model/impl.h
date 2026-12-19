@@ -89,9 +89,10 @@ struct KvSrc {  // a kv-source layer's compressed KV, index keys and compressor 
   size_t ik_stride() const { return (size_t)cap * 64; }
   size_t iksc_stride() const { return (size_t)cap * 4; }
   static constexpr size_t kCarryStride = 16 * kHead;  // floats
-  KvSrc at(int s) const {
+  KvSrc at(int s, int extent) const {
     KvSrc k = *this;
-    k.ckv += s * ckv_stride(), k.csc += s * csc_stride(), k.ik += s * ik_stride(), k.iksc += s * iksc_stride();
+    k.ckv += extent * ckv_stride(), k.csc += extent * csc_stride();
+    k.ik += extent * ik_stride(), k.iksc += extent * iksc_stride();
     k.carry_kv += s * kCarryStride, k.carry_sc += s * kCarryStride;
     return k;
   }
@@ -144,6 +145,15 @@ struct Model::Impl {
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  int kv_unit[kMaxSlots] = {};  // address in kvs0, distinct from the window/Engram slot
+  // Eager and paired prefill must see the same movable planes and fixed carries.
+  detail::KvSrc slot_kv(int s, int k) const {
+    auto view = kvs0[k].at(unit_of[s], kv_unit[s]);
+    if (opt.kv_pool) view.cap = (slot_ctx_[s] / kKvGuard + 1) * kvs0[k].cap;
+    return view;
+  }
+  static constexpr size_t kMoveBytes = 4u << 20;
+  uint8_t* move_scratch = nullptr;
   float2 *rope_plain, *rope_yarn;
   int kstride;
 
@@ -361,7 +371,7 @@ struct Model::Impl {
   // compressor ran in the encoder chunks)
   void prefill_engram_pair(int u0, int M0, int u1, int M1, int set);
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void attention_p_pair(int L, int u0, int M0, int u1, int M1);
+  void attention_p_pair(int L, int s0, int M0, int s1, int M1);
   void ffn_p(int L, int M, int bos2 = -1);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
@@ -418,7 +428,7 @@ struct Model::Impl {
   void spec_prefill_accept_pair(int u0, int M0, int u1, int M1);
   cudaGraphExec_t spec_graph(int ctx);
   void spec_graphs();
-  void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c);
+  void spec_fill(ops::StepIn& in, int mode, const SpecCfg& c, int limit);
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify = false);
   uint64_t launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound);
   // B3 (docs/batching.md): the batch spec step, drafts across sessions

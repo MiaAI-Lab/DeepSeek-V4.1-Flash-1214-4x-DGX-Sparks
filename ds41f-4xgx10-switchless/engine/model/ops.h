@@ -1,6 +1,7 @@
 // The runner's own small kernels: the glue between engine/kernels, engine/attn and engine/comm
 // (embedding, unpacking all-gathers, Engram's gate, the head's local argmax).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -109,10 +110,16 @@ struct StepIn {
   uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
   uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
   uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
+  // Live compressed KV and index keys can move between commands. Ring buffers,
+  // compressor carries and the drafter continue to index by slot / sess_slot.
+  int32_t kv_slot[kMaxRows];
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
+// Fixed mode uses the original slot table. Do not transfer the optional tail.
+constexpr int kFixedStepWords = offsetof(StepIn, kv_slot) / 4;
+constexpr int step_words(bool pooled) { return pooled ? sizeof(StepIn) / 4 : kFixedStepWords; }
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
-void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s);
+void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s, bool pooled = false);
 
 // ---- sampling (sample.cu) ----
 constexpr int kTopLogprobs = 20;  // top logprobs per row, at most

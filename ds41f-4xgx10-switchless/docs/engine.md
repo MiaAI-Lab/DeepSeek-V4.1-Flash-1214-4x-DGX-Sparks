@@ -620,12 +620,49 @@ Either way the result is bit-reproducible:
 - long and short forks;
 - a turn after a cancelled CED prefill.
 
+### Shared KV pool
+
+By default every slot has a fixed context budget. For workloads with a mix of short and
+long requests, set these values in `scripts/local.sh` on the serving host:
+
+```bash
+SLOTS=16
+BIG_SLOTS=16
+MAX_CTX=1048576
+ENGINE_EXTRA_ARGS="--slice 0 --kv-pool 8388608"
+```
+
+This lets up to 16 requests share 8,388,608 live positions. Each request can still use
+1,048,576 positions. Eight full-length reservations exhaust the pool. Sixteen 512K
+reservations fit. If you already set `ENGINE_EXTRA_ARGS`, keep unrelated flags and
+replace any existing `--slice` setting.
+
+- The server reserves the prompt length plus the requested output limit, capped at
+  `--max-ctx` and rounded up to 2,048 positions. The front end supplies `MAX_TOKENS`
+  when no output limit is given. Set a realistic limit to avoid reserving unused space.
+- Requests wait in arrival order for a free slot and enough capacity. A large request
+  at the head can delay smaller requests. The server keeps a reservation until that
+  request finishes or is cancelled. Prefix reuse across turns uses the session store.
+- Compressed KV and index keys use contiguous extents. If free space is fragmented,
+  rank 0 schedules leftward moves between commands. All ranks copy the live prefixes,
+  including speculative writes. Window rings, compressor carries and draft state stay
+  with their logical slots. Compaction can add latency for large live prefixes.
+- The pool is allocated at startup. Session snapshots, disk spill, per-slot guards and
+  relocation scratch space have separate budgets. Reducing live KV can make more room
+  available to the session store.
+
+`--kv-pool` is for `--mode serve` with `--slice 0` and uniform slots
+(`--big-slots 0` or equal to `--slots`). Both the pool and context sizes must be
+multiples of 2,048. The context limit is at most 1,048,576, and the pool must hold
+between one and `--slots` full contexts. Run the same engine and flags on all ranks.
+Omit `--kv-pool` to restore the fixed layout.
+
 ### Scheduling: time-slicing and batching
 
 One thread runs the requests ([serve.cpp](../engine/server/serve.cpp); [batching.md](batching.md) has
 the design, steps B1 and B2).
 
-- **Slots.** `--slots N` (1 to 8, 1 by default) lays out the per-session state N times (the window
+- **Fixed slots.** `--slots N` (1 to 16, 1 by default) lays out the per-session state N times (the window
   rings, the compressed caches, index keys and carries, the drafter's windows: ~240 MB a slot at
   262,144 positions, allocated before the store). Each slot's state is one session's. A request takes
   its session's slot; else a free one; else the least recently used one whose session no request uses;
