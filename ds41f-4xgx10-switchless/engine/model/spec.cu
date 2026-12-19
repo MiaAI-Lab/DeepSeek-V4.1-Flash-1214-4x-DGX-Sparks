@@ -112,8 +112,7 @@ __device__ __forceinline__ bool cert_row_ok(const ops::StepSamp& sp) {
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                           cudaGraphConditionalHandle h_body, cudaGraphConditionalHandle h_head,
                           cudaGraphConditionalHandle h_fb, int cert_bodies, uint32_t* cert_active,
-                          uint32_t* cert_fb_flag, uint8_t* skip_ix) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
+                          uint32_t* cert_fb_flag, uint8_t* skip_ix, int n) {
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -249,9 +248,14 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
                                 cudaGraphConditionalHandle h_head, cudaGraphConditionalHandle h_fb, IfHandles hif,
                                 cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask, int xbase,
                                 int cgm, int cert_b, int cert_base, uint32_t* cert_active, uint32_t* cert_fb_flag,
-                                uint8_t* skip_ix) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
+                                uint8_t* skip_ix, bool pooled) {
+  // For batch speculation the host tail is per entry. Cache its offsets
+  // before publishing consumption, then expand to the device's row layout.
+  __shared__ int bases[ops::kMaxSess];
+  constexpr int n = ops::kFixedStepWords;
   const uint32_t slot = *counter % ops::kInSlots;
+  if (pooled && threadIdx.x < ops::kMaxSess)
+    bases[threadIdx.x] = static_cast<const volatile ops::StepIn*>(ring)[slot].kv_slot[threadIdx.x];
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
   __syncthreads();
@@ -308,6 +312,12 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
+  }
+  // Verify changes the row layout on device, including padding rows.
+  if (pooled) {
+    __syncthreads();
+    for (int r = threadIdx.x; r < kMaxRows; r += blockDim.x)
+      d->kv_slot[r] = bases[d->sess[r]];
   }
 }
 
@@ -1388,7 +1398,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   // the step's rows, and the body/head switches' values
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, h_head, h_fb, cert_bodies, cert.active, cert.fb_flag,
-                               skip_ix_d);
+                               skip_ix_d, ops::step_words(opt.kv_pool != 0));
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1582,7 +1592,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, h_head, h_fb,
                                      hif, hpass, hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0, cert_b,
-                                     cert_base, cert.active, cert.fb_flag, skip_ix_d);
+                                     cert_base, cert.active, cert.fb_flag, skip_ix_d, opt.kv_pool != 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1968,11 +1978,11 @@ void Model::Impl::spec_use_slot(int s) {
   if (spec && spec->draft) spec->draft->use_slot(s);
 }
 
-void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
+void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c, int limit) {
   in.spec = mode;
   in.thresh = c.thresh;
   in.max_drafts = std::max(0, std::min(dspark::draft_rows(), c.max_drafts));  // blk7: the one-session pass's rows
-  in.pos_end = std::min(c.pos_end, opt.max_ctx);
+  in.pos_end = std::min(c.pos_end, limit);
   in.force = c.force;
   std::copy(c.probe, c.probe + ops::kDrafts, in.probe);
   in.gate = c.gate;
@@ -1990,7 +2000,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
-  spec_fill(in, verify ? ops::kSpecHostVerify : ops::kSpecGiven, c);
+  spec_fill(in, verify ? ops::kSpecHostVerify : ops::kSpecGiven, c, slot_ctx_[cur_slot]);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
@@ -2018,7 +2028,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   const int32_t none = 0;
   ops::StepIn& in = next_in(n, 1, 0, &none, sp);
-  spec_fill(in, ops::kSpecVerify, c);
+  spec_fill(in, ops::kSpecVerify, c, slot_ctx_[cur_slot]);
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
@@ -2039,12 +2049,13 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
 // ---- B3: batch spec steps ----------------------------------------------------------------------------
 
 void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
-  spec_fill(in, mode, b.cfg);
+  spec_fill(in, mode, b.cfg, opt.max_ctx);  // per-entry limits are in spos_end
   in.sbatch = 1;
   for (int k = 0; k < ops::kMaxSess; ++k) {
     const bool has = k < b.n;
     in.sess_on[k] = has && b.on[k] ? 1 : 0;
     in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
+    if (opt.kv_pool) in.kv_slot[k] = has ? kv_unit[b.slot[k]] : 0;
     in.scap[k] = has ? std::max(0, std::min(dspark::draft_rows_batch(), b.cap[k])) : 0;  // blk7: a batch pass's rows
     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
     in.sthresh[k] = has ? b.thresh[k] : 0.f;

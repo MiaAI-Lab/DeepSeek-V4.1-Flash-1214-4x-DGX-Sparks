@@ -53,6 +53,8 @@ enum : int32_t {
   kStSpill,        // state_spill(h)
   kStUnspill,      // state_unspill(h)
   kStKeep,         // state_keep(gen): a planned stop's kept sessions (gen = a | b << 32)
+  kStKvBind,       // h is a logical slot, a its new token offset, b its capacity
+  kStKvMove,       // h slot moves left to a, preserving the first b positions at unchanged capacity
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -242,7 +244,7 @@ struct BatchEnd {
 };
 using OnBatch = std::function<void(int k, const model::SampleOut& o, int row)>;  // entry k's next token: o.row[row]
 std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
-                                 const OnBatch& on);
+                                 const OnBatch& on, bool* retiring = nullptr);
 
 // kCmdBatchTf (docs/batching.md, B4): the entries' rows teacher-forced, in steps of up to c.rows rows of each
 // (1..model::kMaxSessRows; a step of at most kMaxRows rows in all). Entry k feeds tokens[k] (e[k].max_new of
@@ -289,7 +291,7 @@ using OnBatchEarly = std::function<bool(uint64_t step, int k, const model::Sampl
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
                                        int solo = 0, const OnBatchFlush& on_flush = nullptr,
-                                       const OnBatchEarly& on_early = nullptr);
+                                       const OnBatchEarly& on_early = nullptr, bool* retiring = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.

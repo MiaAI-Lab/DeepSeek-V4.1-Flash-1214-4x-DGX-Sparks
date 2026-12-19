@@ -176,8 +176,7 @@ __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16
   }
 }
 
-__global__ void k_step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* d) {
-  constexpr int n = sizeof(StepIn) / 4;
+__global__ void k_step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* d, int n) {
   static_assert(sizeof(StepIn) % 4 == 0 && offsetof(StepIn, tokens) == 0, "StepIn");
   const uint32_t slot = *counter % kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -196,8 +195,8 @@ __global__ void k_wait_seq(const uint64_t* flag, const uint64_t* seq) {
 
 }  // namespace
 
-void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s) {
-  k_step_in<<<1, 128, 0, s>>>(ring, counter, fb, dev);
+void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s, bool pooled) {
+  k_step_in<<<1, 128, 0, s>>>(ring, counter, fb, dev, step_words(pooled));
   CUDA_CHECK(cudaGetLastError());
 }
 

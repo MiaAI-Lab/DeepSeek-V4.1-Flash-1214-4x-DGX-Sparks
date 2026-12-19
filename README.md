@@ -160,6 +160,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
+| `ENGINE_EXTRA_ARGS` | empty | Optional [shared KV pool](ds41f-4xgx10-switchless/docs/engine.md#shared-kv-pool) with `--slice 0 --kv-pool 8388608` for 16 slots sharing 8M positions |
 | `MAX_TOKENS` | `262144` | Default and cap for per-request `max_tokens` (`--max-tokens`; prevents `dsfront`'s 32,768 default from silently truncating long thinking replies) |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
 | `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |

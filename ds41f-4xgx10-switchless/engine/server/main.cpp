@@ -96,6 +96,8 @@
 //   --slots N: N session slots (docs/batching.md, B2): live sessions' states side by side, every step through
 //   the attention kernels' slot tables (serve: N requests decode together); --slot S: the golden modes run
 //   in slot S (the same bits in any slot)
+//   --kv-pool P: serve with P live positions shared by --slots, aligned to 2048.
+//   Requires --slice 0; waiting happens before admission, never mid-generation.
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -297,6 +299,7 @@ struct Args {
   double keep_gib = 0, keep_days = 7;  // kept sessions: written at a planned stop, at most; their age
   int snap_every = 1024, small_rows = 8;
   int slots = 1, slot = 0;
+  int kv_pool = 0;
   int big_slots = 0;  // --big-slots B: slots [0, B) hold --max-ctx, the others --max-ctx / 8 (model::Options::big_slots)  // session slots (model::Options::slots); the golden modes' slot
   int bgraph_bodies = 0;      // DIAGNOSTICS (spec.cu, the batch graph): switch bodies to capture (0: kMaxRows)
   bool bgraph_noif = false;   // DIAGNOSTICS: the entries' accepts without if nodes
@@ -392,6 +395,14 @@ Args parse(int argc, char** argv) {
     else if (s == "--keep-days") a.keep_days = std::atof(val().c_str());
     else if (s == "--snap-every") a.snap_every = std::atoi(val().c_str());
     else if (s == "--slots") a.slots = std::atoi(val().c_str());
+    else if (s == "--kv-pool") {
+      const std::string arg = val();
+      char* end = nullptr;
+      const auto count = std::strtoll(arg.c_str(), &end, 10);
+      if (*end || count <= 0 || count > (1LL << 28))
+        die("--kv-pool needs a positive count of positions");
+      a.kv_pool = (int)count;
+    }
     else if (s == "--big-slots") a.big_slots = std::atoi(val().c_str());
     else if (s == "--bgraph-bodies") a.bgraph_bodies = std::atoi(val().c_str());
     else if (s == "--bgraph-noif") a.bgraph_noif = true;
@@ -462,6 +473,10 @@ Args parse(int argc, char** argv) {
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.kv_pool && (a.mode != "serve" || a.slice != 0 ||
+                    !model::valid_pool(a.kv_pool, a.max_ctx, a.slots, a.big_slots)))
+    die("--kv-pool needs serve, --slice 0, no mixed slots, max_ctx <= 1M and "
+        "max_ctx <= pool <= slots * max_ctx (both aligned to 2048)");
   if (a.weave_ms < 0 || a.weave_ms > 10000) die("--weave-ms must be 0 (no interleave) to 10000");
   if (a.weave_rows < 0 || (a.weave_rows > 0 && (a.weave_rows < 128 || a.weave_rows > a.prefill_rows)))
     die("--weave-rows must be 0 or between 128 and --prefill-rows (%d)", a.prefill_rows);
@@ -624,6 +639,7 @@ int main(int argc, char** argv) {
   mo.draft_head4 = a.draft_head4, mo.draft_markov8 = a.draft_markov8;
   mo.tree_probe = !a.tree_probe.empty();
   mo.slots = a.slots;
+  mo.kv_pool = a.kv_pool;
   mo.big_slots = a.big_slots;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;

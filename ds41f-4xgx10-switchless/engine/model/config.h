@@ -38,6 +38,18 @@ constexpr int kMaxSpecEnts = 8;
 constexpr int kMaxUnits = 64;
 constexpr int kUnitMul = 8;
 
+// Shared live KV: user-visible reservations are rounded in tokens. The guard is
+// extra storage per extent, not part of its budget (>=64 entries at ratio 2).
+constexpr int kKvQuantum = 2048;
+constexpr int kKvGuard = 128;
+static_assert(kKvQuantum % kKvGuard == 0);
+
+constexpr bool valid_pool(int pool, int ctx, int slots, int big) {
+  return slots >= 1 && slots <= kMaxSlots && (!big || big == slots) &&
+         ctx >= kKvQuantum && ctx <= (1 << 20) && ctx % kKvQuantum == 0 &&
+         pool >= ctx && pool <= slots * ctx && pool % kKvQuantum == 0;
+}
+
 // attention, per rank
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank
 constexpr int kHead = 512, kKvPart = kHead / kRanks;     // wkv: 128 rows per rank

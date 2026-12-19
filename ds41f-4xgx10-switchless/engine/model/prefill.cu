@@ -979,8 +979,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   }
 }
 
-void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
+void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
   NVTX_RANGE("attn_pair L%02d", L);
+  const int u0 = unit_of[s0], u1 = unit_of[s1];
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
@@ -1013,8 +1014,8 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   attn::kv_write(U(p.kvx) + (size_t)M0 * kHead, U(w.kv_norm), p.pos + M0, tab, win1, nullptr, M1, p.cs);
   if (ncomp) {
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    const KvSrc k0 = kvs0[kv_slot(L)].at(u0);
-    const KvSrc k1 = kvs0[kv_slot(L)].at(u1);
+    const KvSrc k0 = slot_kv(s0, kv_slot(L));
+    const KvSrc k1 = slot_kv(s1, kv_slot(L));
     dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M0, cw, attn::CompressorCarry{k0.carry_kv, k0.carry_sc}, rope_yarn,
                            k0.compressed(), k0.keys(), p.cs);
     dsk::compressor_emit_p(p.ckvf + (size_t)M0 * kHead, p.cscf + (size_t)M0 * kHead, p.pos + M0, M1, cw,
@@ -1031,8 +1032,8 @@ void Model::Impl::attention_p_pair(int L, int u0, int M0, int u1, int M1) {
   }
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
-  const attn::Compressed ckv0 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(u0).compressed();
-  const attn::Compressed ckv1 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs0[kv_slot(kv_source(L))].at(u1).compressed();
+  const attn::Compressed ckv0 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s0, kv_slot(kv_source(L))).compressed();
+  const attn::Compressed ckv1 = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : slot_kv(s1, kv_slot(kv_source(L))).compressed();
   dsk::sparse_attn_p(U(p.q), p.pos, M0, tab, win0, ckv0, tk, kmax, w.sink, U(p.o), st, 0);
   dsk::sparse_attn_p(U(p.q) + (size_t)M0 * kQ, p.pos + M0, M1, tab, win1, ckv1,
                      tk ? tk + (size_t)M0 * kIdxTopk : nullptr, kmax, w.sink, U(p.o) + (size_t)M0 * kQ, st, 0);
@@ -1670,7 +1671,7 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
     if (fresh && p.n > 0)
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
     if (spec) spec_prefill_hidden_pair(L, M0, M1);
-    attention_p_pair(L, u0, M0, u1, M1);
+    attention_p_pair(L, s0, M0, s1, M1);
     ffn_p(L, M, M0);
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));

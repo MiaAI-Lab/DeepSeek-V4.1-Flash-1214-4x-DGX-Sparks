@@ -242,6 +242,8 @@ bool unfused16() {
 }  // namespace
 
 Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
+  if (opt.kv_pool && !valid_pool(opt.kv_pool, opt.max_ctx, opt.slots, opt.big_slots))
+    die("model: invalid KV pool layout");
   CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   // the side streams' few small kernels go ahead of the main stream's queued GEMV CTAs, or they wait
   // for whole GEMVs to drain (and their results, e.g. the mixes, end up on the critical path)
@@ -269,6 +271,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   nunits = 0;
   for (int s = 0; s < nslots; ++s) {
     unit_of[s] = nunits;
+    kv_unit[s] = opt.kv_pool ? 0 : nunits;
     slot_ctx_[s] = s < nbig ? opt.max_ctx : unit_ctx;
     nunits += s < nbig ? mul : 1;
   }
@@ -278,13 +281,17 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     ring_kv0[L] = dalloc<uint8_t>(nunits * kRingKvBytes);
     ring_sc0[L] = dalloc<uint8_t>(nunits * kRingScBytes);
   }
+  // Fixed slots still own their rings and carries. Only the four position-indexed
+  // planes use the shared arena. A stride is one address unit, NOT a page lookup.
+  const int kv_units = opt.kv_pool ? opt.kv_pool / kKvGuard + nslots : nunits;
+  if (opt.kv_pool) move_scratch = dalloc<uint8_t>(kMoveBytes);
   for (int L : {2, 8, 14, 20}) {
     KvSrc& k = kvs0[kv_slot(L)];
-    k.cap = unit_ctx / ratio_of(L) + 64;  // a big slot: kUnitMul of these end to end (>= max_ctx / ratio + 64)
-    k.ckv = dalloc<uint8_t>(nunits * k.ckv_stride());
-    k.csc = dalloc<uint8_t>(nunits * k.csc_stride());
-    k.ik = dalloc<uint8_t>(nunits * k.ik_stride());
-    k.iksc = dalloc<uint8_t>(nunits * k.iksc_stride());
+    k.cap = opt.kv_pool ? kKvGuard / ratio_of(L) : unit_ctx / ratio_of(L) + 64;
+    k.ckv = dalloc<uint8_t>(kv_units * k.ckv_stride());
+    k.csc = dalloc<uint8_t>(kv_units * k.csc_stride());
+    k.ik = dalloc<uint8_t>(kv_units * k.ik_stride());
+    k.iksc = dalloc<uint8_t>(kv_units * k.iksc_stride());
     k.carry_kv = dalloc<float>(nunits * KvSrc::kCarryStride);
     k.carry_sc = dalloc<float>(nunits * KvSrc::kCarryStride);
   }
@@ -688,7 +695,7 @@ void Model::Impl::use_slot(int s) {
   if (u != cur_unit) hist.swap(hists[cur_unit]), hist.swap(hists[u]);  // Engram's history: slot s's
   cur_slot = s, cur_unit = u;
   for (int L = 0; L < kLayers; ++L) ring_kv[L] = ring_kv0[L] + u * kRingKvBytes, ring_sc[L] = ring_sc0[L] + u * kRingScBytes;
-  for (int k = 0; k < kKvSlots; ++k) kvs[k] = kvs0[k].at(u);
+  for (int k = 0; k < kKvSlots; ++k) kvs[k] = slot_kv(s, k);
   spec_use_slot(u);  // the draft module's windows, once bound
 }
 
@@ -700,13 +707,19 @@ attn::Window Model::Impl::step_win(int L) const {
 
 attn::Compressed Model::Impl::step_ckv(int k) const {
   attn::Compressed c = kvs0[k].compressed();
-  if (nunits > 1) c.slot = in_d->slot, c.kv_stride = kvs0[k].ckv_stride(), c.sc_stride = kvs0[k].csc_stride();
+  if (opt.kv_pool || nunits > 1) {
+    c.slot = opt.kv_pool ? in_d->kv_slot : in_d->slot;
+    c.kv_stride = kvs0[k].ckv_stride(), c.sc_stride = kvs0[k].csc_stride();
+  }
   return c;
 }
 
 attn::IndexKeys Model::Impl::step_keys(int k) const {
   attn::IndexKeys ik = kvs0[k].keys();
-  if (nunits > 1) ik.slot = in_d->slot, ik.k_stride = kvs0[k].ik_stride(), ik.sc_stride = kvs0[k].iksc_stride();
+  if (opt.kv_pool || nunits > 1) {
+    ik.slot = opt.kv_pool ? in_d->kv_slot : in_d->slot;
+    ik.k_stride = kvs0[k].ik_stride(), ik.sc_stride = kvs0[k].iksc_stride();
+  }
   return ik;
 }
 
@@ -1214,6 +1227,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     const int d = R - 1 - std::min(r, R - 1);  // rows after this one (bench: set_pos_stride)
     in.pos[r] = pos0 + R - 1 - d / pos_group * pos_stride - d % pos_group;
     in.slot[r] = cur_unit;
+    if (opt.kv_pool) in.kv_slot[r] = kv_unit[cur_slot];
     in.sess[r] = 0;
   }
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
@@ -1289,6 +1303,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     const int q = std::min(r, R - 1);
     in.tokens[r] = r < R ? b.tokens[r] : 0;
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
+    if (opt.kv_pool) in.kv_slot[r] = kv_unit[b.slot[q]];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
   in.rows = R;
@@ -1405,7 +1420,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
 }
 
 void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
-  ops::step_in(in_h, in_ctr, fb, in_d, st);
+  ops::step_in(in_h, in_ctr, fb, in_d, st, opt.kv_pool != 0);
   forward_rows(R, ctx, flags, sink, pos0);
   // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
   ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
@@ -1808,7 +1823,55 @@ size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
 int Model::slot() const { return d_->cur_slot; }
 int Model::slots() const { return d_->nslots; }
-int Model::slot_ctx(int s) const { return d_->slot_ctx_[s]; }
+int Model::slot_ctx(int s) const {
+  if (s < 0 || s >= slots()) die("model: invalid slot %d", s);
+  return d_->slot_ctx_[s];
+}
+int Model::kv_pool() const { return d_->opt.kv_pool; }
+int Model::kv_base(int s) const {
+  if (s < 0 || s >= slots()) die("model: invalid slot %d", s);
+  return d_->kv_unit[s] * kKvGuard;
+}
+
+// Rank zero broadcasts identical bindings between runs. Compaction is stable,
+// leftwards only, and ordered on the same stream as decode and snapshot I/O.
+void Model::bind_kv(int s, int base, int positions, int preserve) {
+  if (!kv_pool() || s < 0 || s >= slots() || base < 0 || base % kKvGuard ||
+      positions <= 0 || positions > d_->opt.max_ctx || positions % kKvQuantum ||
+      base > kv_pool() + (slots() - 1) * kKvGuard - positions)
+    die("kv pool: bad extent slot=%d base=%d size=%d", s, base, positions);
+  const int to = base / kKvGuard, from = d_->kv_unit[s];
+  if (preserve != -1) {
+    if (to >= from || positions != slot_ctx(s) || preserve < 0 || preserve > positions || preserve % kKvGuard)
+      die("kv pool: invalid compaction");
+    // Unwritten output budget and collective padding are not session state.
+    const int units = preserve / kKvGuard;
+    auto shift = [&](uint8_t* plane, size_t stride) {
+      size_t n = units * stride;
+      const size_t gap = (from - to) * stride;
+      uint8_t* dst = plane + to * stride;
+      uint8_t* src = plane + from * stride;
+      // A left shift in pieces <= gap has no overlapping CUDA copies.
+      // Use the staging buffer only when tiny gaps would cause many launches.
+      const bool stage = gap < n && gap < Impl::kMoveBytes;
+      while (n) {
+        const size_t bytes = std::min(n, stage ? Impl::kMoveBytes : gap);
+        if (stage) CUDA_CHECK(cudaMemcpyAsync(d_->move_scratch, src, bytes, cudaMemcpyDeviceToDevice, d_->st));
+        CUDA_CHECK(cudaMemcpyAsync(dst, stage ? d_->move_scratch : src, bytes, cudaMemcpyDeviceToDevice, d_->st));
+        n -= bytes, dst += bytes, src += bytes;
+      }
+    };
+    for (auto& k : d_->kvs0) {
+      shift(k.ckv, k.ckv_stride());
+      shift(k.csc, k.csc_stride());
+      shift(k.ik, k.ik_stride());
+      shift(k.iksc, k.iksc_stride());
+    }
+  }
+  d_->kv_unit[s] = to;
+  d_->slot_ctx_[s] = positions;
+  if (s == d_->cur_slot) d_->use_slot(s);
+}
 void Model::set_engram(const engram::HashMap* map, engram::Store* store) {
   d_->emap = map;
   d_->store = store;
