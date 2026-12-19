@@ -154,13 +154,32 @@ out["extents"] = extents
 
 def parse_workers():
     local_sh = ROOT / "scripts/local.sh"
+    if not local_sh.exists():
+        return []
+    # Resolve WORKER/WORKER2/WORKER3 by sourcing local.sh in a bash subshell, so local.sh may
+    # source a shared node map or expand variables instead of containing literal assignments.
+    script = (
+        'source "$1" >/dev/null 2>&1 || exit 1; '
+        'printf "%s\\n" "$WORKER" "$WORKER2" "$WORKER3"'
+    )
+    try:
+        r = subprocess.run(
+            ["bash", "-c", script, "bash", str(local_sh)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0:
+            workers = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+            if len(workers) == 3:
+                return workers
+    except Exception:
+        pass
+    # Fallback for local.sh files that cannot be sourced (literal assignments only).
     workers = []
-    if local_sh.exists():
-        text = local_sh.read_text()
-        for var in ("WORKER", "WORKER2", "WORKER3"):
-            m = re.search(rf"^\s*{var}=([^\s#]+)", text, re.M)
-            if m:
-                workers.append(m.group(1).strip("'\""))
+    text = local_sh.read_text()
+    for var in ("WORKER", "WORKER2", "WORKER3"):
+        m = re.search(rf"^\s*{var}=([^\s#]+)", text, re.M)
+        if m:
+            workers.append(m.group(1).strip("'\""))
     return workers
 
 
