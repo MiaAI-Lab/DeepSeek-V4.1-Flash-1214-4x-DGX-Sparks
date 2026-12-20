@@ -2506,10 +2506,15 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
     if constexpr (DMR) {
       s_dmr = s0_dmr + (uint64_t)g_idx;
       sb_dmr = reinterpret_cast<float*>(comm::send_buf(ch, s_dmr));
-      if (g_idx >= 3) {
+      // Reusing this send-buffer slot needs the local consumer done with its previous band
+      // (rs_consumed) and every peer past the preceding arrival watermark (ch.ready). Band
+      // kSlots - 1 also wraps the slot of the collective that preceded this DMR run.
+      if (g_idx >= comm::kSlots - 1) {
         if (tid == 0) {
-          const uint32_t need = (uint32_t)(g_idx - 2);
-          while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+          const uint32_t need = (uint32_t)(g_idx - comm::kSlots + 1);
+          const uint64_t need_ready = s_dmr - comm::kSlots + 1;
+          while (ld_acq_gpu_u32(rs_consumed) < need || comm::ld_acquire_gpu(ch.ready) < need_ready)
+            __nanosleep(32u);
         }
         __syncthreads();
       }
@@ -2645,6 +2650,16 @@ __global__ __maxnreg__(128) void k_moe_down_p24a(
           __syncthreads();
         }
         if (tid == 0) {
+          // ring.h: before posting s, every rank's s - 1 arrivals must be visible and the local
+          // consumers must be done through s - (kSlots - 1). Throttle only the publisher.
+          if (g_idx > 0) {
+            const uint64_t prev = s_dmr - 1;
+            while (comm::ld_acquire_gpu(ch.ready) < prev) __nanosleep(32u);
+          }
+          if (g_idx >= comm::kSlots - 1) {
+            const uint32_t need = (uint32_t)(g_idx - comm::kSlots + 2);
+            while (ld_acq_gpu_u32(rs_consumed) < need) __nanosleep(32u);
+          }
           asm volatile("fence.acq_rel.sys;" ::: "memory");
           comm::Flag* f = ch.post[comm::slot(s_dmr)];
           comm::st_relaxed_sys_u32(&f->nbytes, (uint32_t)((size_t)4 * rq * N_TILE * 4));
@@ -2667,6 +2682,9 @@ __global__ void __launch_bounds__(256) k_rs_finish_bf16_all(comm::DevChannel ch,
   for (int bi = 0; bi < n_bands; ++bi) {
     const uint64_t s = s0 + (uint64_t)bi;
     comm::wait_all(ch, s);
+    // wait_all publishes ch.ready only for multi-CTA grids; a single consumer CTA still needs
+    // this watermark for the W2 producer.
+    if (gridDim.x == 1 && threadIdx.x == 0) comm::st_release_gpu(ch.ready, s);
     const int col0 = bi * 256;
     for (uint32_t j = t0; j < pl; j += stride) {
       const float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
