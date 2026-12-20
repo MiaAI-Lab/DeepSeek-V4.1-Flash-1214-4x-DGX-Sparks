@@ -1075,7 +1075,9 @@ class Server {
     if (!whole(*it)) return;  // a long read: its chunks take their turns (weave)
     const bool had_decoders = !rot_.empty();
     const bool did_prefill = it->n - it->q > o_.small_rows;
-    while (!chunk(*it, had_decoders)) {
+    // A whole() read runs to completion without yielding between chunks (e.g. an image read),
+    // so keep full prefill_rows instead of shrinking to weave_rows or splitting/slicing CED replay.
+    while (!chunk(*it, false)) {
     }
     settle(it);  // it decodes in the next run, first
     if (had_decoders && did_prefill && o_.weave_ms > 0) yield_decode_ = true;
@@ -2140,7 +2142,7 @@ class Server {
         }
         const bool has_dec = !rot_.empty() || !fl.empty();
         if (!whole(*rd, has_dec)) continue;  // a long one (the store lost the session): its chunks take their turns
-        while (!chunk(*rd, has_dec)) {
+        while (!chunk(*rd, false)) {
         }
         const bool on = end(*rd);
         f = std::move(rd->f);
