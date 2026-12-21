@@ -177,6 +177,26 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
 
+### Optional ring settings for long prompts and long completions
+
+If several users submit long text jobs together and the last completion determines batch latency, try this on a configured ring with weights in place:
+
+```bash
+VISION=0 ENGINE_EXTRA_ARGS='--weave-ms 8 --weave-rows 2048 --setenv DSGB10_PF_SLICE=6' ./start-switchless.sh
+```
+
+This example replaces any existing `ENGINE_EXTRA_ARGS` for one launch. Merge other required flags before starting. To revert, restart with your usual settings. The shorter decode window and larger prefill chunks keep prefill and decode interleaved. The slice mask clears bit 0 of the engine default (7), disabling layer slicing for short exact text reads while retaining the other two bits.
+
+On one four-Spark ring, all requests in each batch arrived together with distinct ~24.7k-token prompts and 1,024 output tokens each. Times below are seconds from batch start to the last stream closing (one batch per setting and concurrency).
+
+| Concurrent streams | Default | Example |
+|---:|---:|---:|
+| 4 | 46.22 | 32.79 |
+| 8 | 98.69 | 63.51 |
+| 16 | 197.17 | 120.86 |
+
+At 16 streams, median time to first content fell from 107.95 to 46.19 s, but the **first completed request** took 98.65 s instead of 24.29 s. The longest gap between nonempty streamed content chunks grew from 100 to 309 ms. With only 128 output tokens at the same concurrency, both settings took about 74 s per batch. Keep the defaults if early completions or tighter streaming gaps matter most. Measure on your own workload before adopting these settings.
+
 ## Credits
 
 See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and licence notices.
