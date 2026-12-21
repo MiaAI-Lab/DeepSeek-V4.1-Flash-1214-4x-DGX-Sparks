@@ -195,7 +195,7 @@ On one four-Spark ring, all requests in each batch arrived together with distinc
 | 8 | 98.69 | 63.51 |
 | 16 | 197.17 | 120.86 |
 
-At 16 streams, median time to first content fell from 107.95 to 46.19 s, but the **first completed request** took 98.65 s instead of 24.29 s. The longest gap between nonempty streamed content chunks grew from 100 to 309 ms. With only 128 output tokens at the same concurrency, both settings took about 74 s per batch. Keep the defaults if early completions or tighter streaming gaps matter most. Measure on your own workload before adopting these settings.
+At 16 streams, median time to first content fell from 107.95 to 46.19 s, but the **first completed request** took 98.65 s instead of 24.28 s. The longest gap between nonempty streamed content chunks grew from 100 to 309 ms. With only 128 output tokens at the same concurrency, both settings took about 74 s per batch. Keep the defaults if early completions or tighter streaming gaps matter most. Measure on your own workload before adopting these settings.
 
 ## Credits
 
