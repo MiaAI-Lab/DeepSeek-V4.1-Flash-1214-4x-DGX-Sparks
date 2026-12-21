@@ -2175,7 +2175,7 @@ class Server {
     weave_until_ = reads_.empty() ? 0 : now_s() + 1e-3 * o_.weave_ms;
     const int bs = std::min<int>((int)fl.size(), 16);
     const double est_step = weave_step_ms_[bs] > 0 ? weave_step_ms_[bs] : (bs == 1 ? 26.0 : 38.0);
-    const int planned_steps = (owner_.active || (pf_deadline_on() && deadline_.pending)) ? 1
+    const int planned_steps = (owner_.active || pending_replay_serial_ != 0 || (pf_deadline_on() && deadline_.pending)) ? 1
                               : !reads_.empty() && o_.weave_ms > 0
                                   ? std::clamp((int)std::lround((double)o_.weave_ms / est_step), 1, 6)
                               : grace_until_ > 0 ? 2
@@ -2187,8 +2187,9 @@ class Server {
     deadline_.oldest_enqueue_s = 0.0;
     ++deadline_.generation;
     weave_until_ = 0;
-    // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is
-    if (owner_.active || !io_.submit_waiting() || grace_until_ > 0) ws_.ran();
+    // the interleave: a run that a new request cut short is not the run after a chunk (weave.h): the next is.
+    // Must also clear decode_due while pending_replay_serial_ != 0 because loop() skips io_.pop() until replay finishes.
+    if (owner_.active || pending_replay_serial_ != 0 || !io_.submit_waiting() || grace_until_ > 0) ws_.ran();
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
