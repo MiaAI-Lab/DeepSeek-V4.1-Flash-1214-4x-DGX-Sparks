@@ -1126,6 +1126,14 @@ class Server {
     return oldest > 0.0 ? oldest : last_decode_out_s_;
   }
 
+  static int whole_exact_rows() {
+    static const int v = [] {
+      const char* s = std::getenv("DSGB10_WHOLE_EXACT_ROWS");
+      return s ? std::atoi(s) : 0;
+    }();
+    return v;
+  }
+
   static int next_slice_end(bool ced, bool replay, int lbeg) {
     if (replay) return lbeg < 30 ? 30 : model::kLayers;
     if (ced) return lbeg < 7 ? 7 : (lbeg < 15 ? 15 : 20);
@@ -1139,6 +1147,9 @@ class Server {
     // With active decoders, route CED reads through weave() so encoder chunks and CED replay
     // interleave with decode turns instead of running back-to-back.
     if (has_decoders && r.ced) return false;
+    // Opt-in: a tiny exact turn (non-CED) runs whole instead of four layer slices.
+    const int whole_rows = whole_exact_rows();
+    if (has_decoders && !r.ced && whole_rows > 0 && r.n - r.q <= whole_rows) return true;
     // v8 Bet 1 (bit 1): with active decoders, route 9..127 row exact text prompts through weave()
     // so they slice across layer boundaries [0,10)[10,20)[20,30)[30,40) instead of blocking decode.
     if (has_decoders && !r.ced && (pf_slice_mask() & 1) && r.n - r.q > o_.small_rows) return false;
@@ -1847,7 +1858,8 @@ class Server {
       const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
       const bool use_rows_step = R <= o_.small_rows && !ced && !img && step_ok;
       const int smask = pf_slice_mask();
-      const bool want_slice = has_decoders && !use_rows_step && !r.owns_images && !owner_.active &&
+      const bool whole_exact = has_decoders && !ced && whole_exact_rows() > 0 && R <= whole_exact_rows();
+      const bool want_slice = has_decoders && !use_rows_step && !whole_exact && !r.owns_images && !owner_.active &&
                               ((ced && (smask & 2)) || (!ced && (smask & 1) && R > o_.small_rows));
       if (want_slice) {
         owner_ = SliceOwner{};
