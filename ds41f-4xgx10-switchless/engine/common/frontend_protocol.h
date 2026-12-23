@@ -44,6 +44,26 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // constrained decoding (docs/structured-output.md): a grammar section is the LAST part of the payload (after
+  // prompt[], the prediction and the image part): GrammarHeader, then body[body_len]. Only constrained requests
+  // set it; every other SUBMIT is unchanged. Sent only to an engine whose HELLO has kFeatureGrammar.
+  kFlagGrammar = 32,
+};
+
+// The grammar section's header (engine/grammar/grammar.h parses it). kind: 1 json_schema (body: the schema),
+// 2 json_object (empty body), 3 structural_tag (xgrammar's structural-tag JSON: tool calls), 4 regex, 5 EBNF.
+// flags: bit 0 the grammar starts after the reply's </think> (thinking on), bit 1 parallel tool calls allowed,
+// bit 2 strict. hash: SHA-256 of kind, flags, body (1 + 1 + body_len bytes): the compile cache's key.
+struct GrammarHeader {
+  uint8_t kind;
+  uint8_t flags;
+  uint16_t reserved;  // 0
+  uint32_t body_len;  // <= 1 MiB
+  uint8_t hash[32];
+};
+// HELLO_ENGINE: after name[name_len] an engine may send uint32_t features (absent: 0).
+enum Features : uint32_t {
+  kFeatureGrammar = 1,  // SUBMITs may carry kFlagGrammar
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -115,6 +135,12 @@ enum DoneReason : uint32_t {
   kCancelled = 2,  // CANCEL
   kContext = 3,    // context window full
   kError = 4,      // rejected or failed; error text follows
+  // constrained decoding: the grammar took no token (a dead end) or not the token sampled (a matcher fault) during
+  // generation: the tokens sent so far are valid, the reply is incomplete; error text follows
+  kGrammarError = 5,
+  // constrained decoding: the grammar was rejected before any token (the compiler's message follows: it names
+  // what is unsupported), or the engine has no grammar support
+  kGrammarInvalid = 6,
 };
 
 struct DoneHeader {
@@ -140,6 +166,7 @@ static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
+static_assert(sizeof(GrammarHeader) == 40);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 
 }  // namespace fe

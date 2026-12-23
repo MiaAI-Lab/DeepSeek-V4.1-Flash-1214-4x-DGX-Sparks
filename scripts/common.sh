@@ -38,7 +38,7 @@ load_config() {
     VISION_HOST VISION_BIND VISION_REMOTE_DIR VISION_REMOTE_PYTHON
     MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
     MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
-    OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
+    OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GRAMMAR GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
   local -A exported=()
@@ -727,6 +727,16 @@ build_service_env() {
   eargs+=" --setenv DSGB10_REUSE_EXACT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_GATE_SEP=1"
   if [[ "$GSAMPLE" != 0 ]]; then
     eargs+=" --setenv DSGB10_GSAMPLE=$GSAMPLE --setenv DSGB10_GCOUPLE=$GCOUPLE"
+  fi
+  # Constrained decoding (docs/structured-output.md): each rank reads tokenizer.json beside its binary, where
+  # service.sh installs the checkpoint's (DSGB10_TOKENIZER); rank 0 is also given the path outright.
+  if [[ "$GRAMMAR" == 0 ]]; then
+    eargs+=" --setenv DSGB10_GRAMMAR=0"
+  else
+    export DSGB10_TOKENIZER="$CHECKPOINT_DIR/tokenizer.json"
+    for knob in DSGB10_GRAMMAR_THREADS DSGB10_GRAMMAR_CHECK DSGB10_GRAMMAR_FORCE DSGB10_GRAMMAR_LOG; do
+      [[ "${!knob+x}" == x ]] && eargs+=" --setenv $knob=${!knob}"
+    done
   fi
   if [[ "$COPY_DRAFTS" == 1 ]]; then
     eargs+=" --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=1 --setenv DSGB10_COPY_ENTER=32"

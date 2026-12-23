@@ -44,9 +44,10 @@ prefix reuse, gate, stop strings and loop guard.
 | assistant `thinking` | the turn's `reasoning_content` (see below); `redacted_thinking` is dropped |
 | assistant `text`, `tool_use` | the turn's content and its `tool_calls` (the input as JSON arguments) |
 | `tools` (`name`, `description`, `input_schema`) | function tools; server tools (`web_search_*` and the like, a `type` other than `custom`) are skipped |
-| `tool_choice` | `none` offers no tools; `auto`, `any` and `tool` offer them all: the model cannot be made to call one |
+| `tool_choice` | `auto` leaves the model free and `none` lets it call nothing (the tools stay in the prompt, so the reused prefix holds). `any` makes the reply a tool call to one of `tools`, `tool` a call to the named one, the arguments following that tool's `input_schema`: both are enforced while decoding by a grammar ([protocol.md](protocol.md#constrained-decoding)), as the chat route's `required` and named function are. `disable_parallel_tool_use: true` makes it exactly one call (the chat route's `parallel_tool_calls: false`). A `tool` that is not among the request's custom tools, or `any` without tools, is a 400 |
 | `thinking` | `enabled` and `adaptive` switch thinking on, `disabled` off; without it `--thinking` decides. `display: omitted` is not honoured: the reasoning is returned so that it can come back (below) |
 | `output_config.effort` | the effort: `low` 50, `medium` the server's `--effort` (75), `high` and `xhigh` 75, `max` 100; without it, `thinking.budget_tokens` picks one (under 4,096 low, under 16,384 medium, under 32,768 high, else max). An effort alone does not switch thinking on |
+| `output_config.format` | `{"type": "json_schema", "schema": {...}}`: the reply is a JSON document of the schema, in a text block, enforced while decoding like the chat route's `response_format` of type `json_schema` (and written into the system prompt the same way); with tools on offer the reply is the document or a tool call. Another `type`, or no schema object, is a 400 |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | as on the chat route (`max_tokens` capped by `--max-tokens`) |
 | `cache_control`, `metadata`, `context_management`, `service_tier` | ignored |
 
@@ -58,7 +59,18 @@ Unknown content block types are skipped (the log names them), not refused.
   id, its whole input in one `input_json_delta`: the parser hands over a call once it has parsed).
   An answer of reasoning alone gets an empty text block after it.
 - `stop_reason`: `tool_use` for tool calls, `max_tokens` at the limit, `stop_sequence` (with
-  `stop_sequence` naming it) for a stop string, else `end_turn` (also after the loop guard).
+  `stop_sequence` naming it) for a stop string, else `end_turn` (also after the loop guard). A forced
+  call that `max_tokens` cuts short is `max_tokens`, never `tool_use`.
+- Forced calls (`tool_choice` `any` / `tool`) can fail in three ways of their own. An engine built
+  without grammar support answers 400 `invalid_request_error`, "structured output not supported by
+  this engine build": the choice is never ignored. A schema the engine's grammar compiler refuses is
+  a 400 `invalid_request_error` with the compiler's message, also with `"stream": true`: a stream
+  with a forced call sends its status only when the engine's first frame is in, so until then it
+  sends no `ping` either. A grammar that reaches a dead end mid-reply (the engine's `GRAMMAR_ERROR`)
+  is answered the way an engine failure is: an `error` event (`api_error`) after the blocks written
+  so far, with no `message_delta` or `message_stop`, or HTTP 500 `api_error` when not streamed. The
+  chat route reports the same event as `finish_reason: "error"`; Anthropic's `stop_reason` has no
+  value for it.
 - `usage`: `cache_read_input_tokens` are the prompt tokens the session table reused, `input_tokens`
   the rest of the prompt (Anthropic's meaning: the two add up to the prompt),
   `cache_creation_input_tokens` 0, `output_tokens` the reply's tokens. `message_start` carries the whole
@@ -108,5 +120,5 @@ last one where the reasoning was, and only what comes before is reused.
 ## Testing
 
 `cargo test` (the translation, the event sequence, equal prompts on both routes, the next-turn
-prefix), and `frontend/tools/smoke_test.py` against `dsfront mock-engine`, which ends with the
+prefix; forced tool calls and their errors over HTTP against the mock engine, `grammar::tests`), and `frontend/tools/smoke_test.py` against `dsfront mock-engine`, which ends with the
 Anthropic checks (a tool loop streamed and not, cache reuse, count_tokens, stop reasons, errors).

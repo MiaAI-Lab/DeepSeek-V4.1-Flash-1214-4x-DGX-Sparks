@@ -192,6 +192,19 @@ struct Model::Impl {
   }
   cudaGraphExec_t ensure_sample_graph(int max_rows);
   void run_sample_eager(int max_rows);
+  // ---- grammar masks (docs/structured-output.md; grammar/mask.h): the ring the host's matchers fill ----
+  grammar::MaskHdr* mask_hdr_h = nullptr;    // pinned [kMaskSlots]; nullptr: no grammar support (DSGB10_GRAMMAR=0)
+  uint32_t* mask_bits_h = nullptr;           // pinned [kMaskSlots][kMaxRows][kMaskWords]
+  grammar::MaskCheck* mask_chk_h = nullptr;  // pinned [kOutSlots]; DSGB10_GRAMMAR_CHECK=1 only
+  ops::MaskStall* mask_stall_h = nullptr;    // pinned
+  bool mask_armed = false;                   // Model::mask_arm: the steps launched now wait for their masks
+  enum : uint8_t { kMaskOff = 0, kMaskArmed = 1, kMaskPublished = 2 };
+  uint8_t mask_state[grammar::kMaskSlots] = {};  // by step % kMaskSlots: the newest step that used the slot
+  uint64_t mask_missed = 0;                  // armed steps waited for without their masks (a host bug: see wait())
+  ops::GrammarMask gmask() const { return ops::GrammarMask{mask_hdr_h, mask_bits_h, mask_chk_h, mask_stall_h}; }
+  void mask_in(ops::StepIn& in, uint64_t n);  // step n's StepIn: its mask fields (every StepIn the host writes)
+  grammar::MaskHdr* mask_begin(uint64_t n, uint32_t** bits);
+  void mask_publish(uint64_t n, int rows);
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows

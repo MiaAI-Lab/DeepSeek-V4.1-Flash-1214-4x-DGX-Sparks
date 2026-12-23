@@ -24,6 +24,9 @@
 #   DSGB10_ENGINE_ARGS        the engine's arguments after --mode serve --socket <run/engine.sock>:
 #                             --max-ctx 262144 (the rest are serve's defaults)
 #   DSGB10_FRONT_ARGS         more of dsfront's arguments
+#   DSGB10_TOKENIZER          the checkpoint's tokenizer.json: installed beside the engine on every box as
+#                             bin/tokenizer.json, where each rank reads it for constrained decoding
+#                             (docs/structured-output.md); unset: the engine needs --tokenizer or DSGB10_GRAMMAR=0
 #   DSGB10_NOTE               added to ring.owner: how long the service will hold the ring, say
 #   DSGB10_BIN, DSGB10_FRONT_BIN  the binaries, copied at start (to the workers once the service has
 #                             the ring), so a later build does not change a running service:
@@ -187,7 +190,12 @@ freeze() {  # the binaries as they are now, here, and the fleet file beside the 
     cp "$BIN" "$H/bin/$NAME.new" && mv -f "$H/bin/$NAME.new" "$H/bin/$NAME" &&
     cp "$FLEET" "$H/bin/fleet.conf.new" && mv -f "$H/bin/fleet.conf.new" "$H/bin/fleet.conf" &&
     cp "$FBIN" "$H/bin/dsfront.new" && mv -f "$H/bin/dsfront.new" "$H/bin/dsfront" &&
-    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/"
+    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/" || return 1
+  # constrained decoding (docs/structured-output.md): the checkpoint's tokenizer.json beside the engine on every box
+  # (every rank builds the grammars' vocabulary from its own copy; the ranks compare its hash at startup)
+  if [ -n "${DSGB10_TOKENIZER:-}" ]; then
+    cp "$DSGB10_TOKENIZER" "$H/bin/tokenizer.json.new" && mv -f "$H/bin/tokenizer.json.new" "$H/bin/tokenizer.json"
+  fi
 }
 BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
@@ -200,6 +208,13 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
       log "copying the binary to $w failed"
       return 1
     }
+    if [ -f "$H/bin/tokenizer.json" ]; then  # constrained decoding: the tokenizer beside the engine
+      scp -q -o BatchMode=yes -o ConnectTimeout=10 "$H/bin/tokenizer.json" "$w:$RH/bin/tokenizer.json.new" &&
+        "${SSH[@]}" "$w" "mv -f $RH/bin/tokenizer.json.new $RH/bin/tokenizer.json" || {
+        log "copying tokenizer.json to $w failed"
+        return 1
+      }
+    fi
   done
   BOXES=1
 }

@@ -29,6 +29,28 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// constrained decoding: a grammar section (`GrammarSpec`) is the last part of the payload, after
+/// prompt[], the prediction ids and the image part. Only requests with a constraint set it.
+pub const FLAG_GRAMMAR: u32 = 32;
+
+/// HELLO_ENGINE's optional features word: the engine takes grammar sections.
+pub const FEATURE_GRAMMAR: u32 = 1;
+
+pub const GRAMMAR_JSON_SCHEMA: u8 = 1;
+pub const GRAMMAR_JSON_OBJECT: u8 = 2;
+pub const GRAMMAR_STRUCTURAL_TAG: u8 = 3;
+pub const GRAMMAR_REGEX: u8 = 4;
+pub const GRAMMAR_EBNF: u8 = 5;
+/// the grammar applies from the first token after `</think>` (the reply starts inside reasoning)
+pub const GRAMMAR_AFTER_THINK: u8 = 1;
+/// a tool-call grammar that allows more than one call
+pub const GRAMMAR_PARALLEL: u8 = 2;
+/// the client asked for `strict` (informational: enforcement is the same without it)
+pub const GRAMMAR_STRICT: u8 = 4;
+/// The largest grammar body a SUBMIT carries; the front-end answers 400 for a larger one.
+pub const MAX_GRAMMAR_BODY: usize = 1 << 20;
+/// kind, flags, reserved, body_len, hash
+const GRAMMAR_FIXED: usize = 40;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -40,6 +62,11 @@ pub enum DoneReason {
     Cancelled = 2,
     Context = 3,
     Error = 4,
+    /// constrained decoding: the grammar reached a dead end, or its matcher failed, during generation;
+    /// the tokens sent so far stand
+    GrammarError = 5,
+    /// constrained decoding: the grammar compiler refused the spec; no token was sent, the text says why
+    GrammarInvalid = 6,
 }
 
 impl DoneReason {
@@ -49,10 +76,36 @@ impl DoneReason {
             1 => DoneReason::Length,
             2 => DoneReason::Cancelled,
             3 => DoneReason::Context,
+            5 => DoneReason::GrammarError,
+            6 => DoneReason::GrammarInvalid,
             _ => DoneReason::Error,
         }
     }
 }
+
+/// A SUBMIT's grammar section (docs/protocol.md): what the output must match, compiled and enforced
+/// by rank 0. The body is UTF-8: the JSON schema (kind 1), nothing (2), xgrammar's structural-tag JSON
+/// (3), a regex (4) or EBNF (5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrammarSpec {
+    pub kind: u8,
+    pub flags: u8,
+    pub body: Vec<u8>,
+}
+
+impl GrammarSpec {
+    /// SHA-256 over kind, flags and the body: the same spec hashes the same on every request.
+    pub fn hash(&self) -> [u8; 32] {
+        crate::sha256::sha256(&[&[self.kind, self.flags], &self.body])
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        GRAMMAR_KIND_NAMES.get(self.kind as usize).copied().unwrap_or("unknown")
+    }
+}
+
+/// By kind; 0 is not a kind.
+pub const GRAMMAR_KIND_NAMES: [&str; 6] = ["unknown", "json_schema", "json_object", "structural_tag", "regex", "ebnf"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submit {
@@ -73,6 +126,8 @@ pub struct Submit {
     pub images: Option<Vec<u8>>,
     /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
     pub prediction: Vec<u32>,
+    /// constrained decoding: the grammar section (with FLAG_GRAMMAR); None for a free reply
+    pub grammar: Option<GrammarSpec>,
 }
 
 impl Submit {
@@ -107,6 +162,8 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// FEATURE_* bits, from the optional word after the name; 0 from an engine that sends none
+    pub features: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,7 +250,13 @@ impl Frame {
                 let mut w = W::new(T_SUBMIT);
                 // the whole frame at once: growing by doubling would hold up to twice an image part
                 let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
-                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
+                let grammar = s.grammar.as_ref().filter(|_| s.flags & FLAG_GRAMMAR != 0);
+                w.0.reserve_exact(
+                    SUBMIT_FIXED
+                        + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize)
+                        + s.images.as_ref().map_or(0, Vec::len)
+                        + grammar.map_or(0, |g| GRAMMAR_FIXED + g.body.len()),
+                );
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
@@ -204,6 +267,12 @@ impl Frame {
                 }
                 if let Some(img) = &s.images {
                     w.0.extend_from_slice(img);
+                }
+                if let Some(g) = grammar {
+                    w.0.extend_from_slice(&[g.kind, g.flags, 0, 0]);
+                    w.u32(g.body.len() as u32);
+                    w.0.extend_from_slice(&g.hash());
+                    w.0.extend_from_slice(&g.body);
                 }
                 w.finish()
             }
@@ -222,6 +291,10 @@ impl Frame {
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
+                // the features word is optional: an engine without features sends the frame of before
+                if h.features != 0 {
+                    w.u32(h.features);
+                }
                 w.finish()
             }
             Frame::Tokens(t) => {
@@ -301,6 +374,23 @@ impl Frame {
                 } else {
                     None
                 };
+                // constrained decoding: the grammar section, last; its hash must be the body's
+                let grammar = if flags & FLAG_GRAMMAR != 0 {
+                    let h = r.bytes(4)?;
+                    let (kind, gflags) = (h[0], h[1]);
+                    let n = r.u32()? as usize;
+                    let hash = r.bytes(32)?;
+                    if !(GRAMMAR_JSON_SCHEMA..=GRAMMAR_EBNF).contains(&kind) || n > MAX_GRAMMAR_BODY {
+                        return Err(format!("SUBMIT with a grammar of kind {kind}, {n} bytes"));
+                    }
+                    let g = GrammarSpec { kind, flags: gflags, body: r.bytes(n)?.to_vec() };
+                    if g.hash()[..] != *hash {
+                        return Err("SUBMIT: the grammar's hash does not match its body".into());
+                    }
+                    Some(g)
+                } else {
+                    None
+                };
                 Frame::Submit(Submit {
                     req_id,
                     session_id,
@@ -317,6 +407,7 @@ impl Frame {
                     prompt,
                     images,
                     prediction,
+                    grammar,
                 })
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
@@ -329,7 +420,9 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                // the optional features word: there iff the payload holds four more bytes
+                let features = if r.p.len() - r.i >= 4 { r.u32()? } else { 0 };
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, features })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -438,6 +531,7 @@ mod tests {
             prompt: vec![5; 1000],
             images: Some(img.clone()),
             prediction: Vec::new(),
+            grammar: None,
         };
         let b = Frame::Submit(s).encode();
         let want = 8 + SUBMIT_FIXED + 4 * 2 + 4 * 1000 + img.len();
@@ -474,6 +568,7 @@ mod tests {
             prompt,
             images: Some(part.clone()),
             prediction: Vec::new(),
+            grammar: None,
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
@@ -498,6 +593,120 @@ mod tests {
         assert!(off.image_spans().is_err());
     }
 
+    /// Constrained decoding: the grammar section is the last part of a SUBMIT, after the prediction and
+    /// the image part; without FLAG_GRAMMAR the frame is the one of before.
+    #[test]
+    fn grammar_section_roundtrip_and_layout() {
+        use crate::vision::{Encoded, IMAGE_DIM, IMAGE_TOKEN_ID};
+        let s = Submit {
+            req_id: 7,
+            session_id: 9,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 100,
+            flags: FLAG_KEEP,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt: vec![0, 10, 20, 30, 40],
+            images: None,
+            prediction: Vec::new(),
+            grammar: None,
+        };
+        let plain = Frame::Submit(s.clone()).encode();
+        let g = GrammarSpec { kind: GRAMMAR_JSON_SCHEMA, flags: GRAMMAR_AFTER_THINK | GRAMMAR_STRICT, body: br#"{"type":"object"}"#.to_vec() };
+        // the field without the flag changes nothing: byte for byte the frame of before
+        assert_eq!(Frame::Submit(Submit { grammar: Some(g.clone()), ..s.clone() }).encode(), plain);
+        let with = Submit { flags: FLAG_KEEP | FLAG_GRAMMAR, grammar: Some(g.clone()), ..s.clone() };
+        let b = Frame::Submit(with.clone()).encode();
+        assert_eq!((b.len(), b.capacity()), (plain.len() + 40 + g.body.len(), plain.len() + 40 + g.body.len()));
+        // everything before the section is the plain frame but for the size and the flag
+        assert_eq!(b[8..8 + 48], plain[8..8 + 48]);
+        assert_eq!(u32::from_le_bytes(b[8 + 48..8 + 52].try_into().unwrap()), FLAG_KEEP | FLAG_GRAMMAR);
+        assert_eq!(b[8 + 52..plain.len()], plain[8 + 52..]);
+        let sec = &b[plain.len()..];
+        assert_eq!(sec[..4], [1, 5, 0, 0], "kind, flags, reserved");
+        assert_eq!(u32::from_le_bytes(sec[4..8].try_into().unwrap()) as usize, g.body.len());
+        assert_eq!(sec[8..40], crate::sha256::sha256(&[&[1u8, 5, b'{'][..], &g.body[1..]]), "SHA-256 over kind, flags, body");
+        assert_eq!(sec[8..40], g.hash());
+        assert_eq!(&sec[40..], &g.body[..]);
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(with.clone()));
+        // an empty body (json_object), and the same spec hashes the same, another one differently
+        let obj = GrammarSpec { kind: GRAMMAR_JSON_OBJECT, flags: 0, body: Vec::new() };
+        let eb = Frame::Submit(Submit { grammar: Some(obj.clone()), ..with.clone() }).encode();
+        assert_eq!(eb.len(), plain.len() + 40);
+        assert!(matches!(Frame::decode(T_SUBMIT, &eb[8..], |_| 0).unwrap(), Frame::Submit(x) if x.grammar == Some(obj.clone())));
+        assert_eq!(g.hash(), g.clone().hash());
+        assert_ne!(g.hash(), GrammarSpec { flags: 0, ..g.clone() }.hash());
+        assert_ne!(g.hash(), GrammarSpec { kind: GRAMMAR_EBNF, ..g.clone() }.hash());
+
+        // with a prediction and an image part: prompt, prediction ids, images, grammar
+        let n = 3 * IMAGE_DIM * 2;
+        let mut data = vec![0u8; 4 + 16 + n];
+        data[4 + 16..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
+        let part = crate::vision::payload(&[1], Encoded { rows: vec![3], hashes: vec![11], data, ms: 0.0 });
+        let mut all = Submit {
+            flags: FLAG_KEEP | FLAG_PREDICTION | FLAG_IMAGES | FLAG_GRAMMAR,
+            prediction: vec![5, 6],
+            images: Some(part.clone()),
+            ..with.clone()
+        };
+        all.prompt[1..4].fill(IMAGE_TOKEN_ID);
+        let ab = Frame::Submit(all.clone()).encode();
+        assert_eq!(ab.len(), 8 + SUBMIT_FIXED + 4 + 4 * 5 + 4 * 2 + part.len() + 40 + g.body.len());
+        assert_eq!(&ab[ab.len() - g.body.len()..], &g.body[..], "the grammar section is last");
+        assert_eq!(Frame::decode(T_SUBMIT, &ab[8..], |_| 0).unwrap(), Frame::Submit(all.clone()));
+        assert_eq!(all.image_spans().unwrap(), vec![(1, 3, 11)]);
+
+        // refused: a body that is not the hashed one, a truncated section, bytes after it, kind 0, an
+        // oversize body
+        let mut bad = b.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(Frame::decode(T_SUBMIT, &bad[8..], |_| 0).unwrap_err().contains("hash"));
+        assert!(Frame::decode(T_SUBMIT, &b[8..b.len() - 1], |_| 0).is_err());
+        assert!(Frame::decode(T_SUBMIT, &[&b[8..], &[0u8][..]].concat(), |_| 0).is_err());
+        let zero = Frame::Submit(Submit { grammar: Some(GrammarSpec { kind: 0, ..g.clone() }), ..with.clone() }).encode();
+        assert!(Frame::decode(T_SUBMIT, &zero[8..], |_| 0).is_err());
+        let big = GrammarSpec { kind: GRAMMAR_REGEX, flags: 0, body: vec![b'a'; MAX_GRAMMAR_BODY + 1] };
+        let bigb = Frame::Submit(Submit { grammar: Some(big.clone()), ..with.clone() }).encode();
+        assert!(Frame::decode(T_SUBMIT, &bigb[8..], |_| 0).is_err());
+        let fits = Frame::Submit(Submit { grammar: Some(GrammarSpec { body: vec![b'a'; MAX_GRAMMAR_BODY], ..big }), ..with }).encode();
+        assert!(Frame::decode(T_SUBMIT, &fits[8..], |_| 0).is_ok());
+    }
+
+    /// HELLO_ENGINE's features word is optional: absent, the frame of before and no features.
+    #[test]
+    fn hello_engine_features_word() {
+        let old = HelloEngine { version: VERSION, max_context: 1024, vocab_size: 99, eos_id: 1, max_sessions: 4, name: "dsgb10".into(), features: 0 };
+        let b = Frame::HelloEngine(old.clone()).encode();
+        assert_eq!(b.len(), 8 + 24 + 6, "no features, no word");
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &b[8..], |_| 0).unwrap(), Frame::HelloEngine(old.clone()));
+        let new = HelloEngine { features: FEATURE_GRAMMAR, ..old.clone() };
+        let nb = Frame::HelloEngine(new.clone()).encode();
+        assert_eq!(nb.len(), b.len() + 4);
+        assert_eq!(nb[8..8 + 24 + 6], b[8..]);
+        assert_eq!(nb[nb.len() - 4..], 1u32.to_le_bytes());
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &nb[8..], |_| 0).unwrap(), Frame::HelloEngine(new));
+        // an engine may send the word as zero; fewer than four bytes after the name are not a word
+        let zero = [&b[8..], &0u32.to_le_bytes()[..]].concat();
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &zero, |_| 0).unwrap(), Frame::HelloEngine(old));
+        assert!(Frame::decode(T_HELLO_ENGINE, &[&b[8..], &[1u8, 0][..]].concat(), |_| 0).is_err());
+    }
+
+    #[test]
+    fn grammar_done_reasons() {
+        for (v, reason) in [(5, DoneReason::GrammarError), (6, DoneReason::GrammarInvalid)] {
+            assert_eq!(DoneReason::from_u32(v), reason);
+            assert_eq!(reason as u32, v);
+            let d = Done { req_id: 1, reason, prompt_tokens: 3, cached_tokens: 0, completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0, error: "unsupported: pattern".into() };
+            assert_eq!(Frame::decode(T_DONE, &Frame::Done(d.clone()).encode()[8..], |_| 0).unwrap(), Frame::Done(d));
+        }
+        assert_eq!(DoneReason::from_u32(7), DoneReason::Error, "an unknown reason is still an error");
+    }
+
     #[test]
     fn roundtrip_and_layout() {
         let s = Submit {
@@ -516,6 +725,7 @@ mod tests {
             prompt: vec![0, 10, 20],
             images: None,
             prediction: Vec::new(),
+            grammar: None,
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(b.len(), 8 + 72 + 4 + 12); // header, SubmitHeader, stop id, prompt

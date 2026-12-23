@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "dspark/dspark.h"
 #include "server/cmd.h"
+#include "server/gram.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -147,26 +148,69 @@ model::Ctl to_ctl(const Cmd& c) {
   return t;
 }
 
+// grammar (server/gram.h): a step whose one sampled row is a constrained request's next token and whose rows the
+// host knows before it launches it (a prefill's sample, kCmdRows): its masks, published ahead under the number the
+// step will get. The matcher must stand where the command says (gram_sync), or the request's next token ends it.
+namespace {
+void gram_pre(model::Model& m, uint64_t n, int32_t id, uint32_t gn, int32_t last, int row, int R) {
+  gram_sync(id, gn, last);
+  const GramRun r{id, row, 1, nullptr};
+  gram_fill(m, n, &r, 1, R);
+}
+bool gram_cmd(const model::Model& m, int32_t id) { return id > 0 && gram_hub() && m.grammar_on(); }
+}  // namespace
+
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
-  if (c.flags & kPfReplayOnly)
-    return m.prefill_ced_replay(c.pos0, c.sp, c.handle, snaps, c.pf_lbeg, c.pf_lend);
-  if (c.flags & kPfFresh) m.prefill_fresh();
-  const uint64_t n =
-      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
-                c.pf_lbeg, c.pf_lend);
-  if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next);
+  const bool g = gram_cmd(m, c.gram) && (c.flags & (kPfSample | kPfReplayOnly));
+  const uint64_t n0 = m.next_step();
+  GramArm arm(m, g);
+  if (g) gram_pre(m, n0, c.gram, c.gram_n, c.gram_last, 0, 1);
+  uint64_t n;
+  if (c.flags & kPfReplayOnly) {
+    n = m.prefill_ced_replay(c.pos0, c.sp, c.handle, snaps, c.pf_lbeg, c.pf_lend);
+  } else {
+    if (c.flags & kPfFresh) m.prefill_fresh();
+    n = m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0,
+                  c.pf_lbeg, c.pf_lend);
+    if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next);
+  }
+  if (g && n != n0) m.mask_cancel(n0);  // the chunk did not sample after all
   return n;
 }
 
 void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1) {
   if (c.flags & kPfFresh) m.prefill_fresh();
-  m.prefill_pair(c.slot, c.rows, c.handle, (c.flags & kPfSample) ? &c.sp : nullptr, c.slot2, c.rows2, c.handle2,
-                 (c.flags & kPfSample2) ? &c.sp2 : nullptr, c.pf_lbeg, c.pf_lend, out0, out1);
+  // the segments' samples are the steps next_step() and the one after it, in segment order (model/prefill.cu)
+  const bool s0 = (c.flags & kPfSample) != 0, s1 = (c.flags & kPfSample2) != 0;
+  const bool g0 = s0 && gram_cmd(m, c.gram), g1 = s1 && gram_cmd(m, c.gram2);
+  const uint64_t n0 = m.next_step(), n1 = n0 + (s0 ? 1 : 0);
+  GramArm arm(m, g0 || g1);
+  if (arm.on) {
+    if (s0) g0 ? gram_pre(m, n0, c.gram, c.gram_n, c.gram_last, 0, 1) : gram_none(m, n0);
+    if (s1) g1 ? gram_pre(m, n1, c.gram2, c.gram_n2, c.gram_last2, 0, 1) : gram_none(m, n1);
+  }
+  m.prefill_pair(c.slot, c.rows, c.handle, s0 ? &c.sp : nullptr, c.slot2, c.rows2, c.handle2, s1 ? &c.sp2 : nullptr,
+                 c.pf_lbeg, c.pf_lend, out0, out1);
+  if (arm.on) {
+    if (s0 && *out0 != n0) m.mask_cancel(n0);
+    if (s1 && *out1 != n1) m.mask_cancel(n1);
+  }
+}
+
+void gram_first(const Cmd& c, const model::SampleOut* o0, const model::SampleOut* o1) {
+  if (!gram_hub()) return;
+  const int row = c.op == kCmdRows ? c.rows - 1 : 0;
+  constexpr uint32_t bad = model::ops::kSampNumerical | model::ops::kSampApprox;
+  if (o0 && c.gram > 0 && !(o0->row[row].flags & bad)) gram_commit(c.gram, o0->row[row].token);
+  if (o1 && c.gram2 > 0 && !(o1->row[0].flags & bad)) gram_commit(c.gram2, o1->row[0].token);
 }
 
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
+  const bool g = gram_cmd(m, c.gram);
+  GramArm arm(m, g);
+  if (g) gram_pre(m, m.next_step(), c.gram, c.gram_n, c.gram_last, c.rows - 1, c.rows);  // the last row's sample is the token
   if (m.spec()) {  // the rows go into the draft module's windows too
     model::SpecCfg sc;
     sc.max_drafts = 0;
@@ -283,10 +327,24 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   if (slog)
     std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.4f,\"top_p\":%.4f,\"seed\":%llu,\"n_top\":%d}\n",
                  c.pos0, c.max_new, c.sp.temperature, c.sp.top_p, (unsigned long long)c.sp.seed, c.sp.n_top);
+  // grammar (server/gram.h): the request's matcher stands at tokens[0]; every step launched from here to the return
+  // gets its masks (gfill) once its rows are known and the tokens before them are committed
+  const int32_t gid = gram_cmd(m, c.gram) ? c.gram : 0;
+  GramArm garm(m, gid != 0);
+  if (gid && !gram_sync(gid, c.gram_n, c.tokens[0])) {
+    e.why = kEndGrammar;
+    return e;
+  }
+  int gfilled = 0;  // steps of this loop whose masks are published: first .. first + gfilled - 1
   uint64_t first = 0;
   {
     WatchdogGuard wg(wd);
     first = m.launch_spec(init_rows, c.pos0, c.tokens, c.sp, cfg, init_ver);
+  }
+  if (gid) {
+    const GramRun r{gid, 0, init_rows, c.tokens};
+    gram_fill(m, first, &r, 1, init_rows);
+    gfilled = 1;
   }
   static const bool pause_drain = [] {
     const char* v = getenv("DSGB10_PAUSE_DRAIN");
@@ -305,6 +363,16 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
+    if (gid) gram_check(m, first + i);
+    // grammar: step i + 1's masks (its rows are this step's next_*: the token after the committed ones, then its
+    // drafts), once it is launched and this step's tokens are committed. Called after the emission below and after
+    // each later launch of step i + 1; a step whose tokens end up dropped gets the same masks, which costs nothing.
+    auto gfill = [&] {
+      if (!gid || gfilled != i + 1 || launched <= i + 1) return;
+      const GramRun r{gid, 0, std::max(1, std::min<int>(o.next_rows, model::kMaxRows)), o.next_tok};
+      gram_fill(m, first + i + 1, &r, 1, r.rows);
+      ++gfilled;
+    };
     if (i + 1 < launched) {
       WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
@@ -380,10 +448,14 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
                      "ERROR: uncertified/numerical row detected on solo spec (flags=0x%x, pos=%d, T=%.3f, p=%.3f); "
                      "quarantining request\n",
                      o.row[j].flags, o.pos0 + j, c.sp.temperature, c.sp.top_p);
-        stop = true, e.why = kEndNumerical;
+        stop = true, e.why = gram_end_of(o.row[j].flags);
         break;
       }
       const int32_t t = o.row[j].token;
+      if (gid && !gram_commit(gid, t)) {  // not the grammar's: not emitted, the request ends
+        stop = true, e.why = kEndGrammar;
+        break;
+      }
       if (on) on(e.sampled, o, j);
       ++e.sampled, ++u;
       toks.push_back(t);
@@ -394,6 +466,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
     if (on_flush) on_flush();
+    gfill();  // the step queued ahead
     const bool saw_pause = (o.ctl & kCtlPause) != 0;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
     if (!stop && c.max_steps > 0 && i + 1 >= c.max_steps) stop = true, e.why = kEndPause;
@@ -422,6 +495,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       verify(H), ++launched;
       WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
+      gfill();
     }
     if (stop && i + 1 < launched) {  // the queued step still runs
       wd.started = now_s();
@@ -458,6 +532,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       verify(o.next_pos0 + o.next_rows - 1), ++launched;
       WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
+      gfill();
     }
     if (!pause_pending && !sw_wait)
       m.engram_prefetch(first + i, session_slot, expected_pos, expected_rows);
@@ -508,6 +583,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       std::copy(cc.stop, cc.stop + kMaxStop, x.stop);
       x.sp = cc.sp;
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
+      x.gram = cc.gram, x.gram_n = cc.gram_n;
       Cmd cb = cc;
       cb.n = 1, cb.flags = 0;
       int i = 0;
@@ -557,6 +633,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       }
     }
     cc.pos0 = c.pos0 + tot.sampled, cc.rows = 1, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
+    cc.gram_n = c.gram_n + (uint32_t)tot.sampled;  // grammar: the tokens emitted so far
     cc.spec_tok = e.spec_tok, cc.spec_ms = e.spec_ms;
     copy = !copy, ++switches;
     if (copy && at0 < 0) at0 = tot.sampled, src0 = cs.src, mlen0 = cs.mlen;
@@ -611,7 +688,21 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     return e;
   }
   const int32_t from_device = -1;
+  // grammar (server/gram.h): as spec_loop's, one row a step
+  const int32_t gid = gram_cmd(m, c.gram) ? c.gram : 0;
+  GramArm garm(m, gid != 0);
+  if (gid && !gram_sync(gid, c.gram_n, c.tokens[0])) {
+    e.why = kEndGrammar;
+    e.written = c.pos0;
+    return e;
+  }
+  int gfilled = 0;
   const uint64_t first = launch(c.pos0, c.tokens);
+  if (gid) {
+    const GramRun r{gid, 0, 1, c.tokens};
+    gram_fill(m, first, &r, 1, 1);
+    gfilled = 1;
+  }
   int launched = 1;
   if (c.ahead && may_run(1)) launch(c.pos0 + 1, &from_device), ++launched;
   int32_t fed = c.tokens[0];
@@ -620,16 +711,28 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
+    if (gid) gram_check(m, first + i);
     const uint32_t fl0 = o.row[0].flags;
-    const bool bad_row = (fl0 & (model::ops::kSampNumerical | model::ops::kSampApprox)) != 0;
+    const bool num_row = (fl0 & (model::ops::kSampNumerical | model::ops::kSampApprox)) != 0;
+    // grammar: the token is committed before it is emitted; one the grammar does not take ends the request as a bad row does
+    const bool gbad = !num_row && gid && !gram_commit(gid, o.row[0].token);
+    const bool bad_row = num_row || gbad;
     const int32_t t = bad_row ? 0 : o.row[0].token;
+    auto gfill = [&] {  // step i + 1 feeds t: its row samples after it
+      if (!gid || gfilled != i + 1 || launched <= i + 1) return;
+      const GramRun r{gid, 0, 1, &t};
+      gram_fill(m, first + i + 1, &r, 1, 1);
+      ++gfilled;
+    };
     if (bad_row) {
-      std::fprintf(stderr,
-                   "ERROR: uncertified/numerical row detected on ordinary solo (flags=0x%x, pos=%d); quarantining request\n",
-                   fl0, c.pos0 + i);
+      if (num_row)
+        std::fprintf(stderr,
+                     "ERROR: uncertified/numerical row detected on ordinary solo (flags=0x%x, pos=%d); quarantining request\n",
+                     fl0, c.pos0 + i);
       if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);
+      gfill();
       g_t_late.push_back(now_s());
-      e.why = kEndNumerical;
+      e.why = gbad ? kEndGrammar : gram_end_of(fl0);
       if (i + 1 < launched) {
         wd.started = now_s();
         m.wait(first + i + 1);
@@ -649,6 +752,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
       if (!stop) launch(c.pos0 + i + 1, &t), ++launched;
     }
     if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);  // step i + 1 feeds t
+    gfill();
     g_t_late.push_back(now_s());
     bool stop = false;
     if (o.ctl & kCtlCancel) stop = true, e.why = kEndCancel;
@@ -696,12 +800,34 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     }
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  // grammar (server/gram.h): the entries' matchers stand at their tokens; while one is constrained every step gets masks
+  std::vector<int32_t> gid(n, 0);
+  bool gany = false;
+  for (int k = 0; k < n; ++k) {
+    gid[k] = gram_cmd(m, e[k].gram) ? e[k].gram : 0;
+    if (!gid[k] || !live[k]) continue;
+    gany = true;
+    if (!gram_sync(gid[k], e[k].gram_n, e[k].token)) {
+      live[k] = 0, end[k].why = kEndGrammar;
+      if (retiring) *retiring = true;
+    }
+  }
+  GramArm garm(m, gany);
   struct Step {
     uint64_t id = 0;
     int R = 0;
     int ent[model::kMaxRows] = {};  // row r's entry
+    bool gfilled = false;           // grammar: its masks are published
   };
   std::deque<Step> q;  // launched, not yet waited for
+  // grammar: step s's masks, a row per entry, each sampling after the token tok[r] its row feeds
+  auto gfill = [&](Step& s, const int32_t* tok) {
+    if (!garm.on || s.gfilled) return;
+    GramRun runs[model::kMaxRows];
+    for (int r = 0; r < s.R; ++r) runs[r] = GramRun{gid[s.ent[r]], r, 1, tok + r};
+    gram_fill(m, s.id, runs, s.R, s.R);
+    s.gfilled = true;
+  };
   // the next step of every session still decoding, a row each; its window snapshot first (the ring then
   // holds pos - 128 .. pos - 1)
   auto launch = [&] {
@@ -727,6 +853,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     if (!b.R) return;
     b.nsess = s.R = b.R;
     s.id = m.launch_batch(b);
+    if (b.tokens[0] >= 0) gfill(s, b.tokens);  // the first step: the host's tokens (the others': after the step before)
     q.push_back(s);
   };
   // entry k ends with why after its sample tok_{sampled}: its row in the step queued, if any, still runs
@@ -745,6 +872,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
     g_t_wait.push_back(now_s());
+    if (garm.on) gram_check(m, s.id);
     std::vector<int> row_of(n, -1);  // entry -> its row in this step
     for (int r = 0; r < s.R; ++r) row_of[s.ent[r]] = r;
     if (!q.empty()) {  // the step queued behind this one feeds its samples: their Engram lookups
@@ -764,8 +892,12 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       const bool bad_r = (o.row[r].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) != 0;
       if (ending[k]) {  // its row behind its end: the KV counts; the sample too on a pause, within max_new
         if (x.why == kEndPause && x.sampled < e[k].max_new && !bad_r) {
-          if (on) on(k, o, r);
-          ++x.sampled;
+          if (gid[k] && !gram_commit(gid[k], o.row[r].token)) {
+            x.why = kEndGrammar;
+          } else {
+            if (on) on(k, o, r);
+            ++x.sampled;
+          }
         } else if (bad_r) {
           std::fprintf(stderr,
                        "ERROR: uncertified/numerical row detected on ending batch entry %d (flags=0x%x); quarantining\n",
@@ -779,10 +911,14 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
         std::fprintf(stderr,
                      "ERROR: uncertified/numerical row detected on ordinary batch entry %d (flags=0x%x); quarantining\n",
                      k, o.row[r].flags);
-        stop(k, kEndNumerical);
+        stop(k, gram_end_of(o.row[r].flags));
         continue;
       }
       const int32_t t = o.row[r].token;
+      if (gid[k] && !gram_commit(gid[k], t)) {  // not the grammar's: not emitted, the entry ends
+        stop(k, kEndGrammar);
+        continue;
+      }
       if (on) on(k, o, r);
       ++x.sampled;
       if (o.ctl & (1u << e[k].slot)) stop(k, kEndCancel);
@@ -797,7 +933,18 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
         if (live[k] && !ending[k]) ++left, k1 = k;
       if (left == 1) stop(k1, kEndPause);
     }
+    // grammar: the step queued behind this one feeds this step's samples (committed above): its masks; and the same
+    // for a step launched now with nothing queued before it
+    auto gnext = [&] {
+      if (!garm.on || q.empty() || q.front().gfilled) return;
+      Step& nx = q.front();
+      int32_t t[model::kMaxRows];
+      for (int r = 0; r < nx.R; ++r) t[r] = o.row[row_of[nx.ent[r]]].token;
+      gfill(nx, t);
+    };
+    gnext();
     launch();
+    gnext();
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);
@@ -940,6 +1087,19 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  // grammar (server/gram.h): the entries' matchers stand at their tokens; while one is constrained every step gets masks
+  std::vector<int32_t> gid(n, 0);
+  bool gany = false;
+  for (int k = 0; k < n; ++k) {
+    gid[k] = gram_cmd(m, e[k].gram) ? e[k].gram : 0;
+    if (!gid[k] || !live[k]) continue;
+    gany = true;
+    if (!gram_sync(gid[k], e[k].gram_n, e[k].token)) {
+      live[k] = 0, end[k].why = kEndGrammar;
+      if (retiring) *retiring = true;
+    }
+  }
+  GramArm garm(m, gany);
   // entry k's window snapshots up to kv_end (positions below it hold its history's KV; the ring holds
   // s - 128 .. s - 1), in its slot
   auto snaps = [&](int k, int kv_end) {
@@ -964,6 +1124,29 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     int ncopy[model::ops::kMaxSess] = {};  // of them, drafts from a copy window
     int launch_S = 0;                      // active session count at launch (for active-S EMA)
     bool ema_eligible = false;             // true when step has no KV-only retirees, copy windows, or 1-row bootstrap
+    // grammar: the step's rows as laid out (late_rows, or the launch of a given step): R rows, row r entry lent[r]'s
+    // with input token ltok[r]; gfilled: its masks are published
+    int lR = 0;
+    int32_t ltok[model::kMaxRows] = {};
+    int8_t lent[model::kMaxRows] = {};
+    bool gfilled = false;
+    char gwin[model::ops::kMaxSess] = {};  // entry k's copy window is a grammar's forced chain, not a copy source's
+  };
+  // grammar: step s's masks from its layout: each entry's run of rows (its token after the committed ones, then its
+  // drafts) walked by its matcher. Called once the tokens before the step's rows are committed.
+  auto gfill = [&](Step& s) {
+    if (!garm.on || s.gfilled || s.lR < 1) return;
+    GramRun runs[model::ops::kMaxSess];
+    int nr = 0;
+    for (int r = 0; r < s.lR;) {
+      const int k = s.lent[r];
+      int r1 = r + 1;
+      while (r1 < s.lR && s.lent[r1] == k) ++r1;
+      if (nr < model::ops::kMaxSess) runs[nr++] = GramRun{gid[k], r, r1 - r, s.ltok + r};
+      r = r1;
+    }
+    gram_fill(m, s.id, runs, nr, s.lR);
+    s.gfilled = true;
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
@@ -985,8 +1168,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         const int k = d.sess[r];
         if (k < 0 || k >= n || !s.on[k]) die("spec batch: a copy step's row %d is entry %d's", r, k);
         t[r] = d.tokens[r], p[r] = d.pos[r], sl[r] = e[k].slot;
+        s.ltok[r] = d.tokens[r], s.lent[r] = (int8_t)k;
         ++s.rows[k];
       }
+      s.lR = R;
       for (int k = 0; k < n; ++k)
         if (s.on[k]) run_rows[k] = s.rows[k];
       m.engram_late_rows(R, t, p, sl);
@@ -999,8 +1184,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (!s.on[k]) continue;
       if (nx[k].rows < 1 || nx[k].rows > model::ops::kSessTok || R + nx[k].rows > model::kMaxRows)
         die("spec batch: entry %d brings %d rows to a step of %d", k, nx[k].rows, R);
-      for (int j = 0; j < nx[k].rows; ++j, ++R) t[R] = nx[k].tok[j], p[R] = nx[k].pos0 + j, sl[R] = e[k].slot;
+      for (int j = 0; j < nx[k].rows; ++j, ++R)
+        t[R] = s.ltok[R] = nx[k].tok[j], s.lent[R] = (int8_t)k, p[R] = nx[k].pos0 + j, sl[R] = e[k].slot;
     }
+    s.lR = R;
     m.engram_late_rows(R, t, p, sl);
     s.late = false;
   };
@@ -1086,9 +1273,18 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // of the step running (run_rows: all may be accepted) and this step's drafts.
     if (copy && !given && (S == 1 || kn.shared > 0)) {  // DSGB10_COPY_SHARED=0 keeps shared steps as they are
       int cand[model::ops::kMaxSess], nc = 0;
+      // grammar, jump-forward (docs/structured-output.md): the tokens an entry's grammar forces after its last real
+      // one (each the only token its mask allows) are offered as a window too. They are verified as any draft, and
+      // a forced token IS its row's sample, so they are accepted and the tokens are those of a step without them.
+      int32_t gforced[model::ops::kMaxSess][model::ops::kCopyTok / 4];
+      int ngf[model::ops::kMaxSess] = {};
       for (int j = 0; j < n; ++j) {
         const int k = (j + n_launch) % n;
-        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
+        if (!b.on[k] || ending[k]) continue;
+        if (gid[k]) ngf[k] = gram_forced(gid[k], gforced[k], model::ops::kCopyTok / 4);
+        if (ngf[k] > (ahead ? run_rows[k] : 0)) cand[nc++] = k;
+        else if (src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k, ngf[k] = 0;
+        else ngf[k] = 0;
       }
       nc = std::min(nc, (int)model::ops::kCopyWin);
       const int rows_all = std::min(S == 1 ? kn.rows : kn.shared, m.spec_batch_rows());
@@ -1096,14 +1292,22 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int off = 0, nw = 0;
       for (int j = 0; j < nc; ++j) {
         const int k = cand[j];
-        const int width = std::min(src[k]->width, std::max(1, (rows_all - S) / nc));
+        const bool gf = ngf[k] > 0;
+        const int width = std::min(gf ? ngf[k] : src[k]->width, std::max(1, (rows_all - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
         const int room = model::ops::kCopyTok / nc;
         const int want = std::min(1 + a + width, room);
         b.copy_tok[off] = nx[k].tok[0];
-        const int got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
+        int got;
+        if (gf) {
+          got = 1 + std::min(ngf[k], want - 1);
+          std::copy(gforced[k], gforced[k] + got - 1, b.copy_tok + off + 1);
+        } else {
+          got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
+        }
         if (got < 2 + a) continue;  // nothing past the step running
-        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, kn.mode};
+        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, gf ? 0 : kn.mode};
+        s.gwin[k] = gf ? 1 : 0;
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
@@ -1119,6 +1323,14 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     s.launch_S = S;
     s.ema_eligible = (!given || any_resume) && !s.copy && (act_live == S) && S >= 2;
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
+    if (given) {  // grammar: its layout is the host's (launch_spec_batch's), its masks go now
+      for (int k = 0; k < n; ++k) {
+        if (!b.on[k]) continue;
+        const int nr = b.verify && b.rows[k] > 1 ? b.rows[k] : 1;
+        for (int j = 0; j < nr; ++j, ++s.lR) s.ltok[s.lR] = nr > 1 ? b.rtok[k][j] : b.token[k], s.lent[s.lR] = (int8_t)k;
+      }
+      gfill(s);
+    }
     q.push_back(s);
   };
   // the next step may be queued before the one running ends when every entry decoding fits it: its
@@ -1200,7 +1412,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           if ((vo->ctl & kCtlPause) == 0) {
             bool any_sent = false;
             for (int k = 0; k < n; ++k) {
-              if (!s.on[k] || ending[k] || e[k].sp.n_top != 0) continue;
+              // grammar: a constrained entry's tokens go out only once its matcher has taken them (the emission below)
+              if (!s.on[k] || ending[k] || e[k].sp.n_top != 0 || gid[k]) continue;
               if ((vo->ctl & (1u << e[k].slot)) != 0) continue;
               const int r0 = vo->sess_row0[k], sr = vo->sess_step_rows[k], er = vo->sess_rows[k], p0 = vo->sess_pos0[k];
               if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > vo->step_rows) continue;
@@ -1223,6 +1436,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
+    if (garm.on) gram_check(m, s.id);
     const double t_after_wait = now_s();
     if (vpub_mode == 2) vpub_prev_s = vp_pub_s > 0.0 ? vp_pub_s : t_after_wait;
     g_t_wait.push_back(t_after_wait);
@@ -1232,6 +1446,34 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       std::copy(o.next_stok[k], o.next_stok[k] + model::ops::kSessTok, nx[k].tok);
     }
     if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
+    // grammar: this step's tokens into the matchers, then the queued step's masks, BEFORE anything below that may
+    // wait on the stream (a window snapshot can block on the spill writer, which waits behind the queued step, and
+    // that step's sampler waits for these masks). gbad[k]: the first of entry k's tokens its grammar does not take
+    // (-1: none). Exactly the tokens the emission below emits are committed (gram.h rule 1): it stops after a cancel,
+    // a stop id or max_new, so this loop stops at the same token. (Committing past it fed tokens to a matcher that had
+    // already reached the grammar's end, each logged as a false fault.)
+    std::vector<int> gbad(n, -1);
+    if (garm.on) {
+      for (int k = 0; k < n; ++k) {
+        if (!s.on[k] || !gid[k] || ending[k]) continue;
+        const int er = o.sess_rows[k], r0 = o.sess_row0[k];
+        if (er < 1 || r0 < 0 || r0 + er > model::kMaxRows) continue;  // (the loop below dies on it)
+        for (int j = 0; j < er; ++j) {
+          if (o.row[r0 + j].flags & (model::ops::kSampNumerical | model::ops::kSampApprox)) break;
+          const int32_t t = o.row[r0 + j].token;
+          if (!gram_commit(gid[k], t)) {
+            gbad[k] = j;
+            break;
+          }
+          // where the emission below stops (after this token): a cancel, a stop id, max_new
+          if (solo ? (o.ctl & kCtlCancel) != 0 : (o.ctl & (1u << e[k].slot)) != 0) break;
+          bool at_stop = false;
+          for (int q2 = 0; !at_stop && q2 < e[k].n_stop; ++q2) at_stop = t == e[k].stop[q2];
+          if (at_stop || end[k].sampled + j + 1 >= e[k].max_new) break;
+        }
+      }
+      if (!q.empty()) gfill(q.front());
+    }
     g_t_late.push_back(now_s());
     static const bool weave_timing =
         std::getenv("DSGB10_WEAVE_TIMING") && std::atoi(std::getenv("DSGB10_WEAVE_TIMING")) != 0;
@@ -1295,7 +1537,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
       if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
+        if (src[k] && !s.gwin[k]) src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));  // (not a grammar's forced window)
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
         rate[k].add(c, er, sr);
@@ -1312,10 +1554,14 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
                        "ERROR: uncertified/numerical row detected on batch spec entry %d (flags=0x%x, pos=%d, T=%.3f, p=%.3f); "
                        "quarantining request\n",
                        k, o.row[r].flags, p0 + j, e[k].sp.temperature, e[k].sp.top_p);
-          stop = true, d.why = kEndNumerical;
+          stop = true, d.why = gram_end_of(o.row[r].flags);
           break;
         }
         const int32_t t = o.row[r].token;
+        if (gid[k] && j == gbad[k]) {  // not the grammar's (committed above): not emitted, the entry ends
+          stop = true, d.why = kEndGrammar;
+          break;
+        }
         if (on) on(k, o, r);
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
@@ -1364,6 +1610,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         finish(k, kv_end);
       }
     }
+    // grammar: the step queued ahead (its rows were laid out above from this step's choices): its masks, now that this
+    // step's tokens are committed
+    if (!q.empty()) gfill(q.front());
     // copy drafts, one request alone (decode_loop): `solo` steps without a copy, and no source in sight: it goes on
     // in the speculative loop
     // copy drafts (DSGB10_COPY_SW): a visit that has not had kn.enter copied tokens accepted leaves at its first step without
@@ -1412,6 +1661,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     if (q.empty() && any) {  // not queued ahead: the rows are known now, its lookups go at once
       launch(false, false);
       late_rows(q.back());
+      gfill(q.back());
     }
     if (c.ahead && !sw_exit && !solo_pending && !pause_pending && (c.max_steps <= 0 || n_launch < c.max_steps) &&
         q.size() == 1 && fits())
@@ -1516,21 +1766,26 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdPrefill) {
       wd.started = now_s();
       const uint64_t n = run_prefill(m, c);
-      if (n != ~0ull) m.wait(n);
+      if (n != ~0ull) gram_first(c, &m.wait(n), nullptr);
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdPrefillPair) {
       wd.started = now_s();
       uint64_t n0 = ~0ull, n1 = ~0ull;
       run_prefill_pair(m, c, &n0, &n1);
-      if (n0 != ~0ull) m.wait(n0);
-      if (n1 != ~0ull) m.wait(n1);
+      // each sample is copied out before the next wait: its slot of the ring is not held
+      if (n0 != ~0ull) gram_first(c, &m.wait(n0), nullptr);
+      if (n1 != ~0ull) gram_first(c, nullptr, &m.wait(n1));
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {
       wd.started = now_s();
-      m.wait(run_rows(m, c));
+      gram_first(c, &m.wait(run_rows(m, c)), nullptr);
       wd.started = 0;
+    } else if (c.op == kCmdGrammar) {
+      std::vector<uint8_t> p(std::max(0, c.n));
+      if (!p.empty()) bcast_payload(ring, p.data(), p.size(), rank);
+      gram_apply(c.gram, p.data(), p.size());
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);
     }

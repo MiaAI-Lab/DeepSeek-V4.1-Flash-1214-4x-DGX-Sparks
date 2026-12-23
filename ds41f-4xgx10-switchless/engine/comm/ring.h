@@ -51,7 +51,7 @@ constexpr int kSendLag = kSlots - kDmrDepth;  // wait_all(s) also retires local 
 
 // Both 12-byte hellos reserve bits 2..7 of the flags byte for the server's
 // startup protocol. Zero denotes legacy peers and transport-only tools.
-constexpr uint8_t kServerProtocol = kRanks == 8 ? 7 : 6;
+constexpr uint8_t kServerProtocol = kRanks == 8 ? 9 : 8;  // 8, 9: the grammar vocabulary exchange (server/main.cpp)
 static_assert(kServerProtocol > 0 && kServerProtocol < 64);
 constexpr uint8_t hello_flags(bool bit0, bool bit1, bool server) {
   return uint8_t(bit0) | (bit1 ? 2 : 0) | (server ? kServerProtocol << 2 : 0);

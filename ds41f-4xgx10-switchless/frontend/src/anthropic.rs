@@ -20,7 +20,7 @@
 //! and renders those, as the model wrote them, when the call comes back.
 
 use crate::encoding::Delta;
-use crate::server::{admit, check_auth, collect, dump, prepare, start, stream, ApiError, App, End, Finish, Flavor, Wire};
+use crate::server::{admit, check_auth, collect, dump, prepare, start_checked, stream, ApiError, App, End, Finish, Flavor, Wire};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
@@ -348,8 +348,11 @@ fn effort_for_budget(budget: i64) -> &'static str {
 ///   the reasoning is the conversation's history (the client sends it back), so it is always returned.
 /// - effort: `output_config.effort` (low, medium, high, xhigh, max), else the tier of
 ///   `thinking.budget_tokens`; it says how much only, so on its own it does not switch thinking on.
-/// - tool_choice `none` offers no tools; `auto`, `any` and `tool` offer them all (the model cannot be
-///   made to call one).
+/// - `output_config.format` of type `json_schema` is the chat route's `response_format`: the reply is a
+///   document of the schema (grammar.rs), in a text block.
+/// - tool_choice `none` offers no tools (they stay in the prompt); `auto` leaves the model free; `any`
+///   is the chat route's `required` and `tool` its named function, both enforced by the grammar
+///   (grammar.rs). `disable_parallel_tool_use` is `parallel_tool_calls: false`.
 pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let mut messages = Vec::new();
@@ -380,9 +383,31 @@ pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
             Some("none") => {
                 out.insert("tool_choice".into(), json!("none"));
             }
-            Some("auto" | "any" | "tool") => {}
+            Some("auto") => {}
+            Some("any") => {
+                out.insert("tool_choice".into(), json!("required"));
+            }
+            Some("tool") => {
+                let name = tc.get("name").and_then(Value::as_str).ok_or("tool_choice of type tool needs a name")?;
+                out.insert("tool_choice".into(), json!({"type": "function", "function": {"name": name}}));
+            }
             _ => return Err(format!("invalid tool_choice {tc}; allowed types: auto, any, tool, none")),
         }
+        match tc.get("disable_parallel_tool_use") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(off)) => {
+                out.insert("parallel_tool_calls".into(), json!(!off));
+            }
+            Some(_) => return Err("tool_choice.disable_parallel_tool_use must be a boolean".into()),
+        }
+    }
+    // structured output: `output_config.format` is the chat route's json_schema response_format
+    if let Some(f) = r.get("output_config").and_then(|c| c.get("format")).filter(|v| !v.is_null()) {
+        let schema = match f.get("type").and_then(Value::as_str) {
+            Some("json_schema") => f.get("schema").filter(|s| s.is_object()).ok_or("output_config.format.schema must be a JSON schema object")?,
+            _ => return Err(format!("invalid output_config.format {f}; allowed type: json_schema")),
+        };
+        out.insert("response_format".into(), json!({"type": "json_schema", "json_schema": {"name": "output", "schema": schema, "strict": true}}));
     }
     for k in ["max_tokens", "temperature", "top_p", "top_k", "stream"] {
         if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
@@ -580,6 +605,12 @@ impl Out {
     pub(crate) fn finish(&mut self, end: &End) -> Vec<Value> {
         let mut ev = Vec::new();
         self.conclude(&mut ev);
+        // constrained decoding: a reply the grammar could not finish ends as a failed stream does,
+        // with an error event after what was written (Anthropic has no stop_reason for it)
+        if end.finish == Finish::Error {
+            ev.push(grammar_error().anthropic_json());
+            return ev;
+        }
         ev.push(json!({"type": "message_delta", "delta": {"stop_reason": stop_reason(end), "stop_sequence": end.stop_sequence}, "usage": usage(end)}));
         ev.push(json!({"type": "message_stop"}));
         ev
@@ -593,8 +624,16 @@ impl Out {
     }
 }
 
+/// What a reply that ended with the engine's GRAMMAR_ERROR is answered with on this route: the error
+/// event of a stream, the 500 of an answer that is not streamed. The engine's own text is in the log.
+fn grammar_error() -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "the grammar that constrains this reply reached a dead end; the reply is incomplete")
+}
+
 fn stop_reason(end: &End) -> &'static str {
     match end.finish {
+        // not reached: `finish` and `messages` answer a grammar error as an error
+        Finish::Error => "end_turn",
         Finish::ToolCalls => "tool_use",
         Finish::Length => "max_tokens",
         Finish::Stop if end.stop_sequence.is_some() => "stop_sequence",
@@ -702,10 +741,19 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
     };
     let mut out = Out::new(&id, model);
     if a.p.stream {
+        // a constrained stream is started here, while a refused grammar can still be a 400
+        let (pass, started) = if a.p.grammar.is_some() {
+            match start_checked(&app, &a.p, a.pass.expect("a constrained stream has passed the gate"), a.received_at).await {
+                Ok(g) => (None, Some(g)),
+                Err(e) => return fail(e),
+            }
+        } else {
+            (a.pass, None)
+        };
         let wire = AnthropicWire(out, app.clone(), peer);
-        return stream(app, a.p, a.req, a.pass, a.received_at, wire);
+        return stream(app, a.p, a.req, pass, started, a.received_at, wire);
     }
-    let mut gen = match start(&app, &a.p, a.pass.expect("a request that is not a stream has passed the gate"), a.received_at).await {
+    let mut gen = match start_checked(&app, &a.p, a.pass.expect("a request that is not a stream has passed the gate"), a.received_at).await {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
@@ -714,6 +762,9 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
         Ok(x) => x,
         Err(e) => return fail(e),
     };
+    if end.finish == Finish::Error {
+        return fail(grammar_error());
+    }
     for d in deltas {
         out.delta(d);
     }

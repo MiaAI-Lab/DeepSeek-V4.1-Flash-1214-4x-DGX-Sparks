@@ -1480,7 +1480,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   sp.nodes = nodes;
   // the verdicts (with certified top-p tail check), optional exact fallback If node, exact recovery If node, then draft pass
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &hsw_node, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, ops::kLowRows,
               cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{},
               exact_sample_ctx(h_exact, true));
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
@@ -1502,7 +1502,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kMaxSessRows, this->head, kVocabPart, kDim, logits, chead,
                                   cert.mask, st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, ops::kLowRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     after_samp.assign(1, fbnode);
@@ -1515,7 +1515,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   cudaGraphNode_t exact_node;
   CUDA_CHECK(cudaGraphAddNode(&exact_node, g, after_samp.data(), nullptr, after_samp.size(), &ep));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st, gmask());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &exact_node, nullptr, 1, mode));
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
@@ -1660,7 +1660,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       forward_body(R, ctx, 0, nullptr, 0);
     } else {
       forward_rows(R, ctx, 0, nullptr, 0);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows, {}, exact_sample_ctx(h_exact, true));
     }
     g_xbody = false, g_ctail = false;
@@ -1695,7 +1695,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
                             : (b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows));
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
       forward_head(R, is_cert, 0, nullptr, 0);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss,
                   R > kDecodeRows ? kMaxRows : kDecodeRows,
                   is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{},
                   exact_sample_ctx(h_exact, true));
@@ -1727,7 +1727,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, dsk::kLowRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, false);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, kDecodeRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     // branch 2: R = 9..16 exact fallback
@@ -1738,7 +1738,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     else
       dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kDecodeRows, head, kVocabPart, kDim, logits, chead, cert.mask,
                                   st, 1, &in_d->rows, true);
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows, {},
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, gmask(), sp.ss, kDecodeRows, {},
                 exact_sample_ctx(h_exact, true));
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, fbnode);
@@ -1753,7 +1753,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     cudaGraphNode_t exact_node;
     CUDA_CHECK(cudaGraphAddNode(&exact_node, g, tail.data(), nullptr, tail.size(), &ep));
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-    ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st);
+    ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, sp.ss, exact_sample_ctx(h_exact, true), st, gmask());
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     tail.assign(1, exact_node);
   }
@@ -2255,6 +2255,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, b.verify ? ops::kSpecHostVerify : ops::kSpecGiven, b);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
@@ -2291,6 +2292,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   in.rows = 1;  // the device's
   in.nsess = b.n;
   in.step = (uint32_t)n;
+  mask_in(in, n);
   spec_fill_batch(in, ops::kSpecVerify, b);
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");

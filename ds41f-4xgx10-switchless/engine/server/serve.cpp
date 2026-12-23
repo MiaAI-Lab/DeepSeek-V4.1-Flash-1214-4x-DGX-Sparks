@@ -49,6 +49,7 @@
 #include "model/batch_cost.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/gram.h"
 #include "server/weave.h"
 
 #include <poll.h>
@@ -146,6 +147,10 @@ struct Request {
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
+  // constrained decoding (fe::kFlagGrammar; docs/structured-output.md): the request's grammar spec, compiled once on
+  // arrival (the reader's thread) so that a spec the compiler rejects never reaches the engine's loop
+  bool has_gram = false;
+  grammar::Spec gram;
 };
 
 struct Event {
@@ -318,7 +323,9 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
-      if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
+      const bool gflag = (r.h.flags & fe::kFlagGrammar) != 0;  // the grammar section follows everything else
+      size_t tail = base;                                       // where the parts before it end
+      if (!(r.h.flags & fe::kFlagImages) ? (gflag ? p.size() < base : p.size() != base) : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
@@ -342,14 +349,33 @@ class Io {
           rows += s.rows;
         }
         const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
-        if (p.size() != off + rows * fe::kImageDim * 2) return false;
+        tail = off + rows * fe::kImageDim * 2;
+        if (gflag ? p.size() < tail : p.size() != tail) return false;
         r.img.resize(rows * fe::kImageDim);
         std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
       }
       r.conn = c;
       r.t_recv = now_s();
+      std::string gerr;  // constrained decoding: a spec that cannot be honoured is the client's error (HTTP 400)
+      if (gflag) {
+        grammar::Hub* hub = gram_hub();
+        if (!hub) gerr = "structured output not supported by this engine build";
+        else if (!grammar::parse_spec(p.data() + tail, p.size() - tail, &r.gram, &gerr)) {
+        } else {
+          std::string cerr;
+          double ms = 0;
+          if (!hub->engine().compile(r.gram, &cerr, &ms)) gerr = "grammar rejected: " + cerr;
+          else if (ms > 50.0)
+            std::printf("serve: grammar %s compiled in %.1f ms (kind %d, %zu bytes)\n", grammar::hex(r.gram.hash).c_str(), ms,
+                        (int)r.gram.kind, r.gram.body.size());
+          r.has_gram = gerr.empty();
+        }
+      }
       const std::string err = validate(r);
-      if (!err.empty()) {
+      if (!gerr.empty()) {
+        done(r, fe::kGrammarInvalid, 0, 0, r.t_recv, 0, gerr);
+        forget(r);
+      } else if (!err.empty()) {
         done(r, fe::kError, 0, 0, r.t_recv, 0, err);
         forget(r);
       } else {
@@ -567,7 +593,17 @@ struct Flight {
   int next_slot = -1, next_rows = 0, next_pos0 = 0;
   int32_t next_tok[model::ops::kSessTok] = {};
   void clear_cont() { next_slot = -1, next_rows = 0, next_pos0 = 0; }
+  // constrained decoding: the request's grammar id on every rank (0: none; kCmdGrammar at its start, dropped at its
+  // finish), and why it failed
+  int32_t gram = 0;
 };
+// the request's grammar in a command that samples its next token: the id, the tokens emitted so far, the last one
+void gram_of(Cmd& c, const Flight& f) {
+  c.gram = f.gram, c.gram_n = (uint32_t)f.out.size(), c.gram_last = f.out.empty() ? -1 : f.out.back();
+}
+void gram_of2(Cmd& c, const Flight& f) {
+  c.gram2 = f.gram, c.gram_n2 = (uint32_t)f.out.size(), c.gram_last2 = f.out.empty() ? -1 : f.out.back();
+}
 
 int valid_cont(const Flight& f, int slot, int pos, int pos_end) {
   if (f.next_rows <= 1 || f.next_slot != slot || f.next_pos0 != pos) return 0;
@@ -1157,6 +1193,18 @@ class Server {
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
+    if (f.rq.has_gram) {  // constrained decoding: the spec to every rank, once; each compiles it and runs its own matcher
+      if (++gram_seq_ <= 0) gram_seq_ = 1;
+      f.gram = gram_seq_;
+      std::vector<uint8_t> pay = gram_payload(f.rq.gram, (f.rq.gram.flags & grammar::kAfterThink) != 0, f.rq.stop);
+      Cmd c{};
+      c.op = kCmdGrammar;
+      c.gram = f.gram;
+      c.n = (int32_t)pay.size();
+      issue(c);
+      bcast_payload(ring_, pay.data(), pay.size(), 0);
+      gram_apply(f.gram, pay.data(), pay.size());
+    }
     flying_.insert(h.session_id);
     reads_.emplace_back();
     const auto it = std::prev(reads_.end());
@@ -1702,6 +1750,7 @@ class Server {
     c.rows2 = owner_.rows2;
     c.handle2 = S2->h;
     c.sp2 = f2.sp;
+    gram_of(c, f1), gram_of2(c, f2);
     c.pf_lbeg = lbeg;
     c.pf_lend = lend;
     c.flags = (last_slice && !owner_.cancelled ? kPfSample : 0) |
@@ -1787,6 +1836,7 @@ class Server {
     c.pos0 = owner_.pos;
     c.rows = owner_.rows;
     c.sp = f.sp;
+    gram_of(c, f);
     c.handle = S->h;
     c.pf_lbeg = lbeg;
     c.pf_lend = lend;
@@ -1928,6 +1978,7 @@ class Server {
       c.rows = kReplay;
       c.flags = kPfCed | kPfSample | kPfReplayOnly;
       c.sp = f.sp;
+      gram_of(c, f);
       c.handle = S->h;
       if (r.end_snap) c.snaps[c.n_snaps++] = n;
       {
@@ -1990,6 +2041,7 @@ class Server {
       c.pos0 = pos;
       c.rows = R;
       c.sp = f.sp;
+      gram_of(c, f);
       c.handle = S->h;
       for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
@@ -2001,6 +2053,7 @@ class Server {
         if (use_rows_step) {
           r.all_pf = false;
           c.op = kCmdRows;
+          if (pos + R != n) c.gram = 0;  // (never: a rows step is the read's last; only its sample is the request's token)
           std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
           issue(c);
           const uint64_t k = run_rows(m_, c);
@@ -2113,9 +2166,21 @@ class Server {
         c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
         issue(c);
       }
-      return ended(f, fe::kError);
+      return ended(f, (r.first.row[r.first_row].flags & model::ops::kSampMaskEmpty) ? (uint32_t)fe::kGrammarError : (uint32_t)fe::kError);
     }
     const int32_t tok0 = r.first.row[r.first_row].token;
+    // constrained decoding: the token is the matcher's before it is sent (the other ranks did the same after their wait)
+    if (f.gram && !gram_commit(f.gram, tok0)) {
+      drain();
+      if (r.end_snap && !r.replay_done) {
+        Cmd c{};
+        c.op = kCmdState;
+        c.slot = s;
+        c.ops[c.n_ops++] = {kStDropSnap, S->h, n, 0};
+        issue(c);
+      }
+      return ended(f, fe::kGrammarError);
+    }
     tokens(f.rq, r.first, r.first_row);
     f.last_token_enqueue_s = now_s();
     f.out.push_back(tok0);
@@ -2422,6 +2487,7 @@ class Server {
     c.pos0 = pos;
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
+    gram_of(c, f);
     c.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
     c.limit = m_.slot_ctx(S->slot);
     const int pos_end_solo = (int)std::min<int64_t>(c.limit, (int64_t)pos + c.max_new);
@@ -2510,7 +2576,7 @@ class Server {
     add(f.de, e);
     ++f.slices;
     S->w = std::max(S->w, e.written);
-    if (e.fed > 0 && e.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
+    if (e.fed > 0 && e.why != kEndNumerical && e.why != kEndGrammar) {  // the history: the token it started from, and the samples fed after it
       S->hist.push_back(c.tokens[0]);
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
@@ -2518,6 +2584,7 @@ class Server {
     const bool planned_pause = e.why == kEndPause && !pause;
     if (planned_pause) pause = woven = true;
     const uint32_t why = e.why == kEndNumerical                              ? fe::kError
+                         : e.why == kEndGrammar                              ? fe::kGrammarError
                          : cancel || e.why == kEndCancel                     ? fe::kCancelled
                          : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                          : e.why == kEndContext                              ? fe::kContext
@@ -2554,6 +2621,7 @@ class Server {
       rejoin(*S[k], pos, f.rq.h.req_id);
       BatchEntry& x = e[k];
       x.slot = S[k]->slot, x.handle = S[k]->h, x.pos0 = pos, x.token = f.out.back();
+      x.gram = f.gram, x.gram_n = (uint32_t)f.out.size();
       const int left = (int)f.rq.h.max_new_tokens - (int)f.out.size();
       x.max_new = turns ? std::min(left, weave::turn_left(f.turn, o_.slice)) : left;  // a turn while others wait for a slot
       x.limit = m_.slot_ctx(S[k]->slot), x.snap_every = o_.snap_every;
@@ -2816,12 +2884,13 @@ class Server {
       } else {
         S[k]->w = std::max(S[k]->w, e[k].pos0 + x.fed);
       }
-      if (x.fed > 0 && x.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
+      if (x.fed > 0 && x.why != kEndNumerical && x.why != kEndGrammar) {  // the history: the token it started from, and the samples fed after it
         S[k]->hist.push_back(e[k].token);
         S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
       why[k] = x.why == kEndNumerical                                          ? fe::kError
+               : x.why == kEndGrammar                                          ? fe::kGrammarError
                : cancel[k] || x.why == kEndCancel                              ? fe::kCancelled
                : x.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                : x.why == kEndContext                                          ? fe::kContext
@@ -2919,14 +2988,26 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected" : "";
+    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected"
+                            : why == fe::kGrammarError ? "grammar_error: the grammar allowed no token or rejected the sampled one; the reply is incomplete"
+                            : "";
     if (f.t_done <= 0) io_.done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err);
+    if (f.gram) {  // constrained decoding: every rank lets the request's matcher go
+      Cmd c{};
+      c.op = kCmdGrammar;
+      c.gram = f.gram;
+      issue(c);
+      gram_apply(f.gram, nullptr, 0);
+      f.gram = 0;
+      static const bool glog = getenv("DSGB10_GRAMMAR_LOG") && atoi(getenv("DSGB10_GRAMMAR_LOG")) != 0;
+      if (glog || why == fe::kGrammarError) std::printf("serve: %s\n", gram_stats_line(m_).c_str());
+    }
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
-    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError ? find(h.session_id) : nullptr;
+    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError && why != fe::kGrammarError ? find(h.session_id) : nullptr;
     if (S) thin(*S);
     if (m_.kv_pool() && S && S->slot >= 0) persist_slot(S->slot, true);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
@@ -3052,6 +3133,7 @@ class Server {
   int next_h_ = 1;
   uint64_t clock_ = 0;
   std::mt19937_64 rng_{std::random_device{}()};
+  int32_t gram_seq_ = 0;  // constrained decoding: the last grammar id given
 };
 
 }  // namespace
@@ -3073,7 +3155,10 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.max_ctx);
+  // constrained decoding: the capability word after the name (a front-end never sends a grammar without the bit)
+  const uint32_t features = gram_hub() && m.grammar_on() ? (uint32_t)fe::kFeatureGrammar : 0u;
+  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).add(&features).take(), o.max_ctx);
+  if (features) std::printf("serve: constrained decoding on (xgrammar; docs/structured-output.md)\n");
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log

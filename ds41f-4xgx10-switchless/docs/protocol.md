@@ -33,7 +33,7 @@ Front-end → rank 0
 | type | name | payload |
 |---|---|---|
 | 0x01 | `HELLO` | `{u32 version; u32 reserved}` |
-| 0x02 | `SUBMIT` | `SubmitHeader`, `u32 stop_ids[n_stop_ids]`, `u32 prompt[n_prompt]` |
+| 0x02 | `SUBMIT` | `SubmitHeader`, `u32 stop_ids[n_stop_ids]`, `u32 prompt[n_prompt]`, then the optional parts their flags announce, in this order: the prediction ids (`PREDICTION`), the image part (`IMAGES`), the grammar section (`GRAMMAR`) |
 | 0x03 | `CANCEL` | `{u64 req_id}` |
 | 0x04 | `RELEASE` | `{u64 session_id}`: the front-end will not continue this session; free its state |
 
@@ -41,7 +41,7 @@ Rank 0 → front-end
 
 | type | name | payload |
 |---|---|---|
-| 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]` |
+| 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]`, then optionally `u32 features` |
 | 0x82 | `TOKENS` | `{u64 req_id; u32 n; u32 flags}`, `u32 ids[n]`, then `f32 logprob[n]` if `flags & 1`, then `n * n_top` pairs `{u32 id; f32 logprob}` if `flags & 2` |
 | 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
 
@@ -55,7 +55,8 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION
+  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION,
+                                 // 32 GRAMMAR (a grammar section ends the payload: "Constrained decoding")
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -65,7 +66,7 @@ struct SubmitHeader {            // 72 bytes
 
 struct DoneHeader {              // 56 bytes
   uint64_t req_id;
-  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR
+  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR, 5 GRAMMAR_ERROR, 6 GRAMMAR_INVALID
   uint32_t prompt_tokens;        // n_prompt
   uint32_t cached_tokens;        // prompt tokens whose KV was reused, not computed
   uint32_t completion_tokens;    // ids sent in TOKENS frames for this request
@@ -93,6 +94,87 @@ struct DoneHeader {              // 56 bytes
 - With `LOGPROBS`, `TOKENS` carries the log-probability of each sampled id under the distribution it
   was sampled from (after temperature, before top-k/top-p), and, if `n_top_logprobs > 0`, the top
   ids of that distribution. The mock engine sends zeros.
+
+## Constrained decoding
+
+A request whose reply must match a grammar (OpenAI `response_format`, a forced or `strict` tool call;
+Anthropic `tool_choice` `any` / `tool`) carries the grammar with its `SUBMIT`. The front-end builds the
+spec (`frontend/src/grammar.rs`); rank 0 compiles it and masks the sampler with it. The front-end
+never checks the reply against the grammar.
+
+- **Capability.** `HELLO` from rank 0 may end with a `u32 features` word after `name[name_len]`. It is
+  there iff the payload is at least 4 bytes longer than `24 + name_len`; absent, `features` is 0.
+  Bit 0 (`FEATURE_GRAMMAR = 1`): the engine takes grammar sections. The other bits are reserved and
+  sent as 0. The front-end only sends `GRAMMAR` to an engine that set the bit; a constrained request
+  for an engine without it is answered HTTP 400 (`invalid_request_error`, "structured output not
+  supported by this engine build") and never sent unconstrained.
+- **The section.** With `flags & GRAMMAR` (32), the last part of the `SUBMIT` payload, after `prompt[]`,
+  after the prediction ids (`PREDICTION`) and after the image part (`IMAGES`), is:
+
+  ```
+  struct GrammarHeader {           // 40 bytes, little-endian, no padding
+    uint8_t  kind;                 // 1 JSON_SCHEMA, 2 JSON_OBJECT, 3 STRUCTURAL_TAG, 4 REGEX, 5 EBNF
+    uint8_t  flags;                // 1 ACTIVATE_AFTER_THINK_END, 2 ALLOW_PARALLEL_CALLS, 4 STRICT
+    uint16_t reserved;             // 0
+    uint32_t body_len;             // <= 1048576 (1 MiB)
+    uint8_t  hash[32];             // SHA-256 over: kind (1 byte), flags (1 byte), body
+  };
+  char body[body_len];             // UTF-8, not terminated
+  ```
+
+  The body is the JSON schema's text (kind 1), empty (kind 2: any JSON object), xgrammar's
+  structural-tag JSON (kind 3), a regular expression (kind 4) or an EBNF grammar (kind 5). The hash
+  names the spec: equal specs hash equally on every request, so rank 0 can key its cache of compiled
+  grammars on it without reading the body again. A `SUBMIT` without the flag is, byte for byte, the
+  frame of before. The front-end answers HTTP 400 for a body over 1 MiB instead of sending it.
+- **Flags.** `ACTIVATE_AFTER_THINK_END`: the prompt ends with `<think>`, so the reply starts inside
+  reasoning; the grammar applies from the first token after the sampled `</think>` and the reasoning
+  is free. Clear: the prompt ends with `</think>` (thinking off) and the grammar applies from the
+  first generated token. The grammar itself never contains `<think>` or `</think>`, and must not be
+  used to force `</think>`. `ALLOW_PARALLEL_CALLS`: a tool-call grammar that allows more than one call
+  (clear with `parallel_tool_calls: false`; the structural tag's `stop_after_first` is what enforces
+  it). `STRICT`: the client asked for `strict`; enforcement is the same without it. The last two
+  inform (logs, metrics); both are part of the hash.
+- **Structural tags** (kind 3) describe a tool-call block in the model's own syntax, as the chat
+  encoding renders one. With `TAG` one tool and `CALLS` a whole block:
+
+  ```
+  TAG   = {"type":"tag","begin":"<｜DSML｜ invoke name=\"NAME\">\n",
+           "content":{"type":"json_schema","json_schema":PARAMETERS,"style":"deepseek_v4_1_xml"},
+           "end":"</｜DSML｜ invoke>\n"}
+  CALLS = {"type":"sequence","elements":[
+            {"type":"const_string","value":"\n\n<｜DSML｜ calls>\n"},
+            {"type":"tags_with_separator","tags":[TAG,...],"separator":"","at_least_one":true,"stop_after_first":!parallel},
+            {"type":"const_string","value":"</｜DSML｜ calls>"}]}
+  ```
+
+  | request | `format` of `{"type":"structural_tag","format":...}` |
+  |---|---|
+  | `tool_choice: "required"` | `CALLS` over every tool |
+  | a named function | `CALLS` over that tool |
+  | JSON `response_format`, tools on offer (`auto`) | `{"type":"or","elements":[{"type":"json_schema","json_schema":S}, CALLS]}` (`S`: the schema, `{"type":"object"}` for `json_object`) |
+  | `auto`, a tool with `strict: true` | `{"type":"triggered_tags","triggers":["<｜DSML｜ calls>"],"tags":[{"type":"tag","begin":"<｜DSML｜ calls>\n","content":<the tags_with_separator>,"end":"</｜DSML｜ calls>"}],"excludes":[],"at_least_one":false,"stop_after_first":false}`: text is free, a call block is held to the schemas once the model opens one (a tool that is not strict takes any arguments, `{"type":"object"}`) |
+
+  xgrammar's `deepseek_v4_1_xml` style allows `[ \n\r\t]*` where the model writes one line break:
+  after an invoke's `name="...">`, between parameters, before `</｜DSML｜ invoke>`, and around a
+  `string="false"` value. The front-end's parsers read any such run there (and trim it from a
+  `string="false"` value; a `string="true"` value keeps its whitespace, which is content), so every
+  call the grammar allows is reported as a tool call (`encoding::tests::tool_calls_with_the_whitespace_a_grammar_allows`).
+  `｜` is U+FF5C, the `｜DSML｜` token's own character, as UTF-8. `PARAMETERS` is the tool's
+  `parameters` schema, `{"type":"object"}` when it has none. A forced call wins over a
+  `response_format`. A tool name with `"` or a line break cannot be written in a `begin` and is a 400.
+- **Outcomes.** A spec the grammar compiler refuses ends the request with `DONE{reason =
+  GRAMMAR_INVALID}`, the compiler's message (naming what is not supported) as the error text, and no
+  `TOKENS`: rank 0 compiles before it generates. The front-end answers HTTP 400
+  (`invalid_request_error`) with that text, also for a stream, whose status it holds back until the
+  first `TOKENS` or `DONE` of a constrained request has arrived. `GRAMMAR_ERROR` ends a request whose
+  grammar reached a dead end, or whose matcher failed, during generation; the `TOKENS` sent before it
+  stand and the error text is for the log. The front-end ends the reply with `finish_reason:
+  "error"` (the Messages API: an `error` event after what was streamed, HTTP 500 otherwise), and
+  `RELEASE`s the session, as after `ERROR`: rank 0 may leave it in any state after either reason.
+  `LENGTH` is unchanged: `max_new_tokens` ids were sent, whether or not the grammar had completed, and
+  the front-end reports `length` for a constrained reply that was cut, whatever it parsed out of it.
+  A completed grammar allows only a stop id, so a complete reply ends with `STOP` as any other does.
 
 ## Sessions and exact prefix reuse
 
@@ -155,6 +237,16 @@ reasoning when the prompt ends in `<think>`, a short answer that quotes the last
 tool result, and a DSML tool call when the last user message contains `MOCK_TOOL <name> <json
 arguments>`. `MOCK_LOOP` makes it repeat itself (to test the loop guard) and `MOCK_LONG <n>`
 streams n filler tokens.
+It sends the `features` word with `FEATURE_GRAMMAR` (not with `--no-grammar` or
+`DSFRONT_MOCK_NO_GRAMMAR=1`, which stand in for an engine built without it) and answers a `SUBMIT`
+with a grammar section by script: an instance of the JSON schema, a small object for `json_object`, a
+call block for the first tool of a forced call (every tool with `MOCK_PARALLEL` where the grammar
+allows several), after the reasoning when the prompt ends in `<think>`. `MOCK_GRAMMAR_DEADEND` ends
+such a reply after three tokens with `GRAMMAR_ERROR`; `MOCK_GRAMMAR_INVALID`, or a schema outside the
+few keywords its generator knows, ends it with `GRAMMAR_INVALID` before any token. It is not a grammar
+matcher and masks nothing: it tests the front-end's side (`cargo test grammar` runs these paths over
+HTTP with a byte tokenizer, no model files). Real grammars are matched on the CPU by the engine's own
+mock (`engine/grammar`).
 A `SUBMIT` with a prediction (`FLAG_PREDICTION`, copy drafts: [copy.md](copy.md)) carries the client's predicted
 output as token ids right after `prompt[]` (before an image part), their count in the header's `reserved` word.
 The ids only ever serve as drafts. Only requests with a prediction set the flag, and only a front-end started with

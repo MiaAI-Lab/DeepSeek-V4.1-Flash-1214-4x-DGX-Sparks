@@ -23,3 +23,8 @@ if(DSGB10_NVTX)
   target_compile_definitions(dsmodel PUBLIC DSGB10_NVTX)
 endif()
 add_executable(scratch_arena_test tests/scratch_arena_test.cpp)
+
+# Grammar masks (docs/structured-output.md): the sampler under masks against the CPU reference, on the ring
+# (engine/comm/run4.sh build/model/mask_tests). Hardware only.
+add_executable(mask_tests tests/mask_tests.cu)
+target_link_libraries(mask_tests dsmodel)

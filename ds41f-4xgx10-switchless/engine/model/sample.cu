@@ -65,6 +65,23 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+// Grammar masks: spin until the host has published the step's mask slot (MaskHdr::seq == StepIn::mask_seq). Only
+// called when StepIn::any_masked is set; a step without constrained rows never comes here.
+__device__ __forceinline__ uint32_t mask_wait(const GrammarMask& gm, const StepIn* in) {
+  const uint32_t* flag = &gm.hdr[in->mask_slot % grammar::kMaskSlots].seq;
+  const uint32_t want = in->mask_seq;
+  uint32_t spins = 0;
+  while (ld_acquire_sys_u32(flag) != want) {
+    __nanosleep(100);
+    ++spins;
+  }
+  return spins;
+}
 
 __device__ __forceinline__ uint64_t mix64(uint64_t x) {
   x ^= x >> 31;
@@ -269,7 +286,7 @@ template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint32_t* ctl, SampleOut* outs,
                                                      int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
-                                                     float lpmin, CertSample cert, ExactSample exact) {
+                                                     float lpmin, CertSample cert, ExactSample exact, GrammarMask gm) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -282,10 +299,24 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
   __shared__ uint32_t s_ctl;
+  __shared__ uint32_t s_hbad;
 
   wait_prev();
   const int t = threadIdx.x;
   const int R = in->rows;
+  // Grammar masks: the step's slot must be the host's published one before any row reads it (the host fills it
+  // while the step's forward pass runs). A step with no constrained row (any_masked == 0) skips all of it.
+  const bool mask_on = gm.hdr != nullptr && in->any_masked != 0;
+  if (mask_on) {
+    if (t == 0) {
+      const uint32_t spins = mask_wait(gm, in);
+      if (blockIdx.x == 0 && gm.stall) {
+        gm.stall->steps += 1;
+        if (spins) gm.stall->stalled += 1, gm.stall->spins += spins;
+      }
+    }
+    __syncthreads();
+  }
   const bool cert_on = cert.active != nullptr && (*cert.active != 0u);
   const bool exact_armed = exact.mask != nullptr && exact.has_hexact;
   // Reset exact recovery bitmap before the post_grid/wait_all/finish_grid full-grid barrier.
@@ -305,7 +336,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   uint8_t* sb = comm::send_buf(ch, s);
   if (blockIdx.x == 0 && t == 0) {
     const uint32_t c = ch.rank == 0 ? *reinterpret_cast<const volatile uint32_t*>(ctl) : 0u;
-    *reinterpret_cast<uint4*>(sb) = make_uint4(c, 0, 0, 0);
+    // DSGB10_GRAMMAR_CHECK: this rank's hash of the step's masks rides the header's spare words (0 otherwise, as before)
+    const uint64_t mh = mask_on ? gm.hdr[in->mask_slot % grammar::kMaskSlots].hash : 0ull;
+    *reinterpret_cast<uint4*>(sb) = make_uint4(c, (uint32_t)mh, (uint32_t)(mh >> 32), 0);
   }
 #define ROW_PARAMS                                                                                          \
   const StepSamp sp = in->samp[min(max(b < R ? in->sess[b] : 0, 0), kMaxSess - 1)]; /* row b's session's */ \
@@ -320,7 +353,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const bool cand = trunc || n_top > 0;                                                                     \
   const int pos = in->pos[b];                                                                               \
   const bool cert_mode2 = cert_on && !greedy && trunc && gum && top_k == 0;                                 \
-  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k, (void)cert_mode2;
+  /* grammar: the row's mask (nullptr: unconstrained), and this rank's slice of it */                       \
+  const uint32_t* mrow = (mask_on && b < R) ? mask_row(gm, in, b) : nullptr;                                \
+  const uint32_t* mw = mrow ? mrow + vocab0 / 32 : nullptr;                                                 \
+  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k, (void)cert_mode2, (void)mw;
   for (int j = 0; j < PER; ++j) {
   const int b = blockIdx.x + j * G;
   ROW_PARAMS
@@ -337,13 +373,14 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       if (cert_on && cert.mask[i >> 2] == 0) continue;
       const float4 q = l4[i];
       const float e[4] = {q.x, q.y, q.z, q.w};
+      const uint32_t nib = mask_nib(mw, i);
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         if (!isfinite(e[c]))
           bad_local = 1u;
         else {
           if (fabsf(e[c]) > 1e15f) range_local = 1u;
-          if (e[c] > m) m = e[c], mi = vocab0 + 4 * i + c;
+          if (((nib >> c) & 1u) && e[c] > m) m = e[c], mi = vocab0 + 4 * i + c;
         }
       }
     }
@@ -363,9 +400,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         const bool active_i = i < kVec && (!cert_on || cert.mask[i >> 2] != 0);
         const float4 q = active_i ? l4[i] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
         const float e[4] = {q.x, q.y, q.z, q.w};
+        const uint32_t nib = active_i ? mask_nib(mw, i) : 0u;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-          const int k = (active_i && isfinite(e[c])) ? bin_of(m, e[c]) : 256;
+          const int k = (active_i && isfinite(e[c]) && ((nib >> c) & 1u)) ? bin_of(m, e[c]) : 256;
           // warp-aggregated: one atomic per distinct bin of the warp
           const unsigned peers = __match_any_sync(0xffffffffu, k);
           if (k < 256 && (t & 31) == __ffs(peers) - 1) atomicAdd(&hist[k], __popc(peers));
@@ -384,9 +422,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         if (cert_on && cert.mask[i >> 2] == 0) continue;
         const float4 q = l4[i];
         const float e[4] = {q.x, q.y, q.z, q.w};
+        const uint32_t nib = mask_nib(mw, i);
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-          if (!isfinite(e[c])) continue;
+          if (!isfinite(e[c]) || !((nib >> c) & 1u)) continue;
           if (bin_of(m, e[c]) <= last) {
             const int k = atomicAdd(&s_n, 1);
             cv[k] = e[c];
@@ -426,16 +465,21 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const float M_lo = cert_mode2 ? cert.gcand[b].v : 0.f;
       for (int i = t; i < kVec; i += kThreads) {
         const bool pruned = cert_on && cert.mask[i >> 2] == 0;
+        const uint32_t nib = mask_nib(mw, i);
         if (!pruned) {
           const float4 q = l4[i];
           const float e[4] = {q.x, q.y, q.z, q.w};
           if (need_z) {
 #pragma unroll
-            for (int c = 0; c < 4; ++c) z += expf((e[c] - m) * invT);
+            for (int c = 0; c < 4; ++c) {
+              if (!((nib >> c) & 1u)) continue;
+              z += expf((e[c] - m) * invT);
+            }
           }
           if (need_gum) {
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
+              if (!((nib >> c) & 1u)) continue;
               const int id = vocab0 + 4 * i + c;
               const float g = e[c] * invT + gumbel(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
               if (better(g, id, gv, gi)) gv = g, gi = id, gl = e[c];
@@ -447,6 +491,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           const float bv_[4] = {bv4.x, bv4.y, bv4.z, bv4.w};
 #pragma unroll
           for (int c = 0; c < 4; ++c) {
+            if (!((nib >> c) & 1u)) continue;  // the pruned tail is the ALLOWED tokens of the pruned blocks
             const float err = xn_b * bv_[c] + 1e-3f;
             const float lo = cv_[c] - err;
             const float hi = cv_[c] + err;
@@ -475,7 +520,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       float dl = -INFINITY;
       if (relax > 0.f && greedy && ss && in->spec == kSpecVerify && !in->sbatch && b + 1 < R) {
         const int d = in->tokens[b + 1];
-        if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
+        // a draft the row's mask does not allow is never relax-accepted (dl stays -inf: rejected)
+        if (d >= vocab0 && d < vocab0 + kVocabPart && mask_ok(mw, d - vocab0))
+          dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
       }
       const float z_pub = row_bad ? -1.f : z;
       // For untruncated Gumbel outside safe uncentered range, signal recovery via gv = -INFINITY, gi = INT_MAX.
@@ -526,7 +573,16 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       }
     }
   }
-  if (t == 0) s_ctl = comm::ld_cv16(comm::src(ch, s, 0)).x;
+  if (t == 0) {
+    const uint4 h0 = comm::ld_cv16(comm::src(ch, s, 0));
+    s_ctl = h0.x;
+    uint32_t hb = 0;  // the ranks' mask hashes (0 everywhere unless DSGB10_GRAMMAR_CHECK): any difference fails the step closed
+    for (int r = 1; r < kRanks; ++r) {
+      const uint4 hr = comm::ld_cv16(comm::src(ch, s, r));
+      hb |= (hr.y != h0.y || hr.z != h0.z) ? 1u : 0u;
+    }
+    s_hbad = hb;
+  }
   comm::finish_grid(ch, s);  // starts with a barrier: the copies above are done
 
   SampleOut& o = outs[in->step % kOutSlots];
@@ -563,6 +619,13 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         if (better(all_[r].m, all_[r].mi, M, Mi)) M = all_[r].m, Mi = all_[r].mi;
       float Z = 0.f;
       bool num_bad = !isfinite(M) || (!greedy && (!isfinite(invT) || !(invT > 0.f)));
+      const bool masked = mrow != nullptr;
+      if (s_hbad) num_bad = true;  // the ranks hold different masks for this step: no token of it is trusted
+      if (gm.chk) {
+        grammar::MaskCheck& ck = gm.chk[in->step % kOutSlots];
+        atomicOr(reinterpret_cast<unsigned long long*>(masked ? &ck.applied : &ck.unapplied), 1ull << b);
+        if (s_hbad) ck.hash_bad = 1u;
+      }
       for (int r = 0; r < kRanks; ++r) {
         if (all_[r].z < 0.f || !isfinite(all_[r].z))
           num_bad = true;
@@ -574,6 +637,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       int tok = Mi;
       float val = M, lp = -log_z_rel;
       uint32_t fl = num_bad ? kSampNumerical : 0u;
+      if (masked && M == -INFINITY) fl |= kSampMaskEmpty;  // no allowed token on any rank: a grammar dead end
       bool row_need_exact = false;
 
       if (!greedy && (!trunc || nu == 0)) {
@@ -612,7 +676,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         while (exact_cnt < nu && uv[exact_cnt] > tx) ++exact_cnt;
         int K = nu;
         if (top_k > 0 && top_k < K) K = top_k;
-        bool exact_ok = !num_bad && (top_k == 0 || top_k <= exact_cnt) && (n_top <= exact_cnt);
+        // grammar: when no rank left an allowed logit out of its candidates (tx == -inf, which only a masked row
+        // can reach), the union IS the row's whole allowed set: a top-k or top-logprobs count past it is exact
+        const bool all_in = masked && tx == -INFINITY;
+        bool exact_ok = !num_bad && (top_k == 0 || top_k <= exact_cnt || all_in) && (n_top <= exact_cnt || all_in);
         int keep = K;
         bool crossed = (sp.top_p >= 1.f);
 
@@ -752,7 +819,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       if (!trunc && n_top > 0 && !num_bad) {
         int exact_cnt = 0;
         while (exact_cnt < nu && uv[exact_cnt] > tx) ++exact_cnt;
-        if (n_top > exact_cnt) {
+        if (n_top > exact_cnt && !(masked && tx == -INFINITY)) {
           if (exact_armed) row_need_exact = true;
           else fl |= kSampApprox;
         }
@@ -827,7 +894,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 // Gumbel / uniform-CDF / top-logprobs with 0 rounding ambiguity, clears exact.mask, and calls finalize_sample.
 __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChannel ch, const float* logits,
                                                                    float* lgath, const StepIn* in, SampleOut* outs,
-                                                                   int32_t* fb, SpecState* ss, ExactSample exact) {
+                                                                   int32_t* fb, SpecState* ss, ExactSample exact,
+                                                                   GrammarMask gm) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ ExactSum192 bmass[256];
@@ -892,24 +960,42 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
     const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);
     const int n_top = min(max(sp.n_top, 0), kTopLogprobs);
     const int pos = in->pos[b];
+    // grammar: the row's FULL mask (every rank holds all kMaskWords words); a token it does not allow takes no
+    // part in anything below (mask_ok is true everywhere for an unconstrained row)
+    const uint32_t* mw = mask_row(gm, in, b);
+    if (t == 0 && gm.chk) {
+      grammar::MaskCheck& ck = gm.chk[in->step % kOutSlots];
+      atomicOr(reinterpret_cast<unsigned long long*>(mw ? &ck.applied : &ck.unapplied), 1ull << b);
+    }
 
     // 2. Global argmax (M, Mi) and finiteness check over all kVocab logits.
     float M = -INFINITY;
     int Mi = INT_MAX;
     uint32_t bad_loc = 0;
+    uint32_t ok_loc = 0;
     for (int i = t; i < kVocab; i += kThreads) {
       const float v = lgath[i];
       if (!isfinite(v))
         bad_loc = 1u;
-      else if (v > M)
-        M = v, Mi = i;
+      else if (mask_ok(mw, i)) {
+        ++ok_loc;
+        if (v > M) M = v, Mi = i;
+      }
     }
     const bool row_bad = (__syncthreads_or(bad_loc) != 0) || (!greedy && (!isfinite(invT) || !(invT > 0.f)));
     block_argmax(M, Mi, sv, si);
+    // the allowed tokens' count: a top-k at or past it keeps them all
+    if (t < 32) si[t] = 0;
+    __syncthreads();
+    atomicAdd(&si[t & 31], (int)ok_loc);
+    __syncthreads();
+    int n_ok = 0;
+    for (int k = 0; k < 32; ++k) n_ok += si[k];
+    __syncthreads();
     const bool num_bad = row_bad || !isfinite(M);
     if (num_bad) {
       if (t == 0) {
-        o.row[b] = SampleRow{0, 0.f, M, kSampNumerical};
+        o.row[b] = SampleRow{0, 0.f, M, kSampNumerical | ((mw && !row_bad && M == -INFINITY) ? kSampMaskEmpty : 0u)};
         fb[b] = 0;
         for (int k = 0; k < n_top; ++k) o.top_id[b][k] = -1, o.top_lp[b][k] = -INFINITY;
       }
@@ -919,7 +1005,8 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
 
     // 3. Exact 192-bit full-vocab partition sum Z_full.
     ExactSum192 z_loc{};
-    for (int i = t; i < kVocab; i += kThreads) z_loc.add_f32_unit(expf((lgath[i] - M) * invT));
+    for (int i = t; i < kVocab; i += kThreads)
+      if (mask_ok(mw, i)) z_loc.add_f32_unit(expf((lgath[i] - M) * invT));
     reduce_sum192(z_loc, s_Zfull);
     const double Zd = s_Zfull.to_double();
     const float log_z_rel = (float)(Zd < 2.0 ? log1p(fmax(0.0, Zd - 1.0)) : log(Zd));
@@ -933,7 +1020,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
         s_Zk = s_Zfull;
       }
       __syncthreads();
-      if (top_k > 0) {
+      if (top_k > 0 && top_k < n_ok) {
         if (t == 0) s_prefix = 0ull, s_rem = top_k;
         __syncthreads();
         for (int pass = 7; pass >= 0; --pass) {
@@ -944,7 +1031,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
           __syncthreads();
           for (int i = t; i < kVocab; i += kThreads) {
             const uint64_t key = make_desc_key(lgath[i], (uint32_t)i);
-            if ((key & pmask) == pref) atomicAdd(&bcnt[(key >> shift) & 0xffu], 1u);
+            if (mask_ok(mw, i) && (key & pmask) == pref) atomicAdd(&bcnt[(key >> shift) & 0xffu], 1u);
           }
           __syncthreads();
           if (t == 0) {
@@ -968,7 +1055,8 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
           ExactSum192 zk_loc{};
           const uint64_t kb = s_kbound;
           for (int i = t; i < kVocab; i += kThreads) {
-            if (make_desc_key(lgath[i], (uint32_t)i) <= kb) zk_loc.add_f32_unit(expf((lgath[i] - M) * invT));
+            if (mask_ok(mw, i) && make_desc_key(lgath[i], (uint32_t)i) <= kb)
+              zk_loc.add_f32_unit(expf((lgath[i] - M) * invT));
           }
           reduce_sum192(zk_loc, s_Zk);
         }
@@ -992,7 +1080,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
             __syncthreads();
             for (int i = t; i < kVocab; i += kThreads) {
               const uint64_t key = make_desc_key(lgath[i], (uint32_t)i);
-              if (key <= kb && (key & pmask) == pref) {
+              if (mask_ok(mw, i) && key <= kb && (key & pmask) == pref) {
                 const int bin = (int)((key >> shift) & 0xffu);
                 atomicAdd(&bcnt[bin], 1u);
                 atomic_add_f32_unit(&bmass[bin], expf((lgath[i] - M) * invT));
@@ -1030,7 +1118,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
         float bg = -INFINITY;
         int bid = INT_MAX;
         for (int i = t; i < kVocab; i += kThreads) {
-          if (make_desc_key(lgath[i], (uint32_t)i) <= eb) {
+          if (mask_ok(mw, i) && make_desc_key(lgath[i], (uint32_t)i) <= eb) {
             const float g = (lgath[i] - M) * invT + gumbel(mix64(base + (uint64_t)i * 0xD1B54A32D192ED03ull));
             if (better(g, i, bg, bid)) bg = g, bid = i;
           }
@@ -1042,7 +1130,8 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
       } else {
         ExactSum192 zn_loc{};
         for (int i = t; i < kVocab; i += kThreads) {
-          if (make_desc_key(lgath[i], (uint32_t)i) <= eb) zn_loc.add_f32_unit(expf((lgath[i] - M) * invT));
+          if (mask_ok(mw, i) && make_desc_key(lgath[i], (uint32_t)i) <= eb)
+            zn_loc.add_f32_unit(expf((lgath[i] - M) * invT));
         }
         reduce_sum192(zn_loc, s_Znuc);
         const float u_rng = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos));
@@ -1059,7 +1148,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
           __syncthreads();
           for (int i = t; i < kVocab; i += kThreads) {
             const uint64_t key = make_desc_key(lgath[i], (uint32_t)i);
-            if (key <= eb && (key & pmask) == pref) {
+            if (mask_ok(mw, i) && key <= eb && (key & pmask) == pref) {
               const int bin = (int)((key >> shift) & 0xffu);
               atomicAdd(&bcnt[bin], 1u);
               atomic_add_f32_unit(&bmass[bin], expf((lgath[i] - M) * invT));
@@ -1106,6 +1195,7 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
       float bg = -INFINITY;
       int bid = INT_MAX;
       for (int i = t; i < kVocab; i += kThreads) {
+        if (!mask_ok(mw, i)) continue;
         const float g = (lgath[i] - M) * invT + gumbel(mix64(base + (uint64_t)i * 0xD1B54A32D192ED03ull));
         if (better(g, i, bg, bid)) bg = g, bid = i;
       }
@@ -1145,14 +1235,16 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
         for (int i = t; i < kVocab; i += kThreads) {
           const float v = lgath[i];
           const uint64_t key = make_desc_key(v, (uint32_t)i);
-          if (has_prev && key <= prev_k) continue;
+          if (!mask_ok(mw, i) || (has_prev && key <= prev_k)) continue;
           if (better(v, i, bv, bi)) bv = v, bi = i;
         }
         block_argmax(bv, bi, sv, si);
         if (t == 0) {
-          o.top_id[b][k] = bi;
-          o.top_lp[b][k] = (bv - M) * invT - log_z_rel;
-          s_prev_key = make_desc_key(bv, (uint32_t)bi);
+          // a masked row may allow fewer tokens than n_top: the list ends there (-1, -inf), as the fast path's
+          const bool none = bi == INT_MAX;
+          o.top_id[b][k] = none ? -1 : bi;
+          o.top_lp[b][k] = none ? -INFINITY : (bv - M) * invT - log_z_rel;
+          if (!none) s_prev_key = make_desc_key(bv, (uint32_t)bi);
         }
         __syncthreads();
       }
@@ -1171,8 +1263,8 @@ __global__ void __launch_bounds__(kThreads) k_sample_exact_recover(comm::DevChan
 }  // namespace
 
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
-            SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows,
-            CertSample cert, ExactSample exact) {
+            SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, GrammarMask gm, SpecState* ss,
+            int max_rows, CertSample cert, ExactSample exact) {
   static const float lpmin = [] {
     const char* e = getenv("DSGB10_RELAX_P");
     return e && atof(e) > 0. ? (float)log(atof(e)) : -INFINITY;
@@ -1189,22 +1281,23 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss, relax, lpmin, cert, exact);
+                 counter, ss, relax, lpmin, cert, exact, gm);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss, relax, lpmin, cert, exact);
+                 fb, counter, ss, relax, lpmin, cert, exact, gm);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in,
-                 ctl, outs, fb, counter, ss, relax, lpmin, cert, exact);
+                 ctl, outs, fb, counter, ss, relax, lpmin, cert, exact, gm);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }
 
 void sample_exact_recover(const comm::DevChannel& ch, const float* logits, float* lgath, const StepIn* in,
-                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s) {
+                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s,
+                          GrammarMask gm) {
   if ((size_t)kVocabPart * sizeof(float) > ch.cap)
     die("sample_exact_recover: %zu bytes exceed the channel's %u", (size_t)kVocabPart * sizeof(float), ch.cap);
-  k_sample_exact_recover<<<1, kThreads, 0, s>>>(ch, logits, lgath, in, outs, fb, ss, exact);
+  k_sample_exact_recover<<<1, kThreads, 0, s>>>(ch, logits, lgath, in, outs, fb, ss, exact, gm);
   CUDA_CHECK(cudaGetLastError());
 }
 

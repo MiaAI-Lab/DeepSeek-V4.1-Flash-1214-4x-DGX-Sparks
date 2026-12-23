@@ -134,6 +134,7 @@
 #include "model/v17_flags.h"
 #include "model/v18_flags.h"
 #include "server/cmd.h"
+#include "server/gram.h"
 #include "server/copy.h"
 #include "server/golden.h"
 #include "server/serve.h"
@@ -342,6 +343,7 @@ struct Args {
   std::string mode = "prefill";
   std::string golden = "/data/dsgb10/golden/prose";
   std::string weights, hashmap, shard[2];
+  std::string tokenizer;  // --tokenizer: the checkpoint's tokenizer.json (constrained decoding, docs/structured-output.md)
   bool inject = false, inject_sub = false, no_engram = false, quiet = false, graphs = true, per_position = false;
   bool profile = false;  // decode: the decode loop is nsys's capture range (--capture-range=cudaProfilerApi)
   bool loop = false, big = false, ced = false, exact = false, graph_sweep = false;
@@ -418,6 +420,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--weights") a.weights = val();
     else if (s == "--draft-weights") a.draft_weights = val();
     else if (s == "--hashmap") a.hashmap = val();
+    else if (s == "--tokenizer") a.tokenizer = comm::fleet_path(val());  // constrained decoding: the checkpoint's tokenizer.json
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
     else if (s == "--inject") a.inject = true;
@@ -915,6 +918,45 @@ int main(int argc, char** argv) {
             all_cfg[r].pf_segment, all_cfg[r].verified_publish, all_cfg[r].pf_layout_flags, all_cfg[r].ag_piece,
             all_cfg[r].v17_flags, all_cfg[r].v18_flags);
     }
+  }
+  // Constrained decoding (docs/structured-output.md): every rank builds the grammars' view of the vocabulary from its
+  // own copy of tokenizer.json and runs its own matcher, so the ranks must hold the same vocabulary: its hash is
+  // all-gathered here and a rank that differs stops the start. DSGB10_GRAMMAR=0: off (no capability bit in HELLO).
+  {
+    const bool want = !std::getenv("DSGB10_GRAMMAR") || std::atoi(std::getenv("DSGB10_GRAMMAR")) != 0;
+    uint64_t mine[2] = {0, 0}, all[comm::kRanks][2] = {};
+    std::string tokp = a.tokenizer;
+    if (want && tokp.empty()) {  // as fleet.conf: tokenizer.json beside this executable (service.sh installs it)
+      char buf[4096];
+      const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+      if (n > 0) {
+        const std::string p = std::string(buf, (size_t)n);
+        const std::string f = p.substr(0, p.rfind('/') + 1) + "tokenizer.json";
+        if (access(f.c_str(), R_OK) == 0) tokp = f;
+      }
+    }
+    if (want && tokp.empty()) {
+      if (a.mode == "serve")
+        die("rank %d: constrained decoding needs --tokenizer <checkpoint>/tokenizer.json (or DSGB10_GRAMMAR=0 to serve "
+            "without structured output)", a.rank);
+    } else if (want) {
+      std::string err;
+      const double tg = now_s();
+      std::unique_ptr<grammar::Engine> ge = grammar::Engine::open(tokp, model::kVocab, &err);
+      if (!ge) die("rank %d: --tokenizer %s: %s", a.rank, tokp.c_str(), err.c_str());
+      if (ge->think_end() < 0) die("rank %d: --tokenizer %s has no </think> token", a.rank, tokp.c_str());
+      mine[0] = ge->vocab_hash(), mine[1] = 1;
+      const int threads = std::getenv("DSGB10_GRAMMAR_THREADS") ? std::atoi(std::getenv("DSGB10_GRAMMAR_THREADS")) : 3;
+      gram_init(std::move(ge), std::max(0, std::min(threads, 16)));
+      std::printf("rank %d: grammar: tokenizer %s (vocabulary hash %016llx, </think> %d) in %.2f s, %d fill threads\n", a.rank,
+                  tokp.c_str(), (unsigned long long)mine[0], gram_hub()->engine().think_end(), now_s() - tg, threads);
+    }
+    ring.allgather_host(mine, all, sizeof mine);
+    for (int r = 1; r < comm::kRanks; ++r)
+      if (all[r][0] != all[0][0] || all[r][1] != all[0][1])
+        die("rank %d: startup: grammar vocabulary mismatch: rank 0 has %016llx (on %llu), rank %d has %016llx (on %llu): "
+            "every rank needs the same tokenizer.json and DSGB10_GRAMMAR", a.rank, (unsigned long long)all[0][0],
+            (unsigned long long)all[0][1], r, (unsigned long long)all[r][0], (unsigned long long)all[r][1]);
   }
   check_copy_config(ring, a);
   ring.finish_config();

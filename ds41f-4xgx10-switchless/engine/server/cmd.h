@@ -84,6 +84,10 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
   kCmdPrefillPair = 22,  // two-session segmented cold exact prefill (DSGB10_PF_SEGMENT=2)
+  // grammar (docs/structured-output.md, server/gram.h): the request's grammar under id `gram`: n bytes of payload
+  // follow (gram_payload: thinking, the stop ids, the spec); n = 0: the request is over, drop the id. Once per
+  // request, never per step: every rank compiles the spec (or takes it from its cache) and runs its own matcher.
+  kCmdGrammar = 23,
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
@@ -138,6 +142,14 @@ struct Cmd {
   // being the prompt's; hist_hash: copy_hist_hash of the pos0 tokens below them (a rank that holds others dies)
   int32_t delta = 0;
   uint64_t hist_hash = 0;
+  // grammar (server/gram.h): the request's grammar id (0: unconstrained), the tokens it has emitted so far and the
+  // last of them (-1: none): kCmdDecode (its tokens[0] is that token), kCmdPrefill with kPfSample and kCmdRows
+  // (the sampled row is the request's next token); gram2 ..: kCmdPrefillPair's second segment (kPfSample2).
+  // kCmdGrammar: gram is the id. Independent of every other field.
+  int32_t gram = 0, gram_last = -1;
+  uint32_t gram_n = 0;
+  int32_t gram2 = 0, gram_last2 = -1;
+  uint32_t gram_n2 = 0;
 };
 
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
@@ -157,6 +169,10 @@ uint64_t run_prefill(model::Model& m, const Cmd& c);
 void run_prefill_pair(model::Model& m, const Cmd& c, uint64_t* out0, uint64_t* out1);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
+// grammar (server/gram.h): the sampled row of a prefill chunk (o0; a pair's second segment: o1) or of kCmdRows is
+// the request's next token: every rank commits it to the request's matcher, as rank 0's server does when it sends
+// it (serve.cpp calls the same function).
+void gram_first(const Cmd& c, const model::SampleOut* o0, const model::SampleOut* o1);
 
 // The decode loop, run by every rank alike. Step i feeds token tok_i at position pos0 + i (tok_0 =
 // c.tokens[0]) and samples tok_{i+1}; step i + 1 is queued before step i ends, with its token left
@@ -168,7 +184,9 @@ uint64_t run_rows(model::Model& m, const Cmd& c);
 // before it ends with its rows left to the device. Stops act per token: what follows a stop token in
 // its step is dropped.
 // kEndSwitch: inside decode_loop only (copy drafts: the request goes on in the other kind of step)
-enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch, kEndNumerical };
+// kEndGrammar: the request's grammar took no token there (a dead end) or not the token sampled (a consistency fault):
+// the token is not emitted and the request ends with a grammar error (docs/structured-output.md).
+enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch, kEndNumerical, kEndGrammar };
 struct DecodeEnd {
   int sampled = 0;     // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;         // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
@@ -234,6 +252,10 @@ struct BatchEntry {
   // and retained draft prefix at [1..resume_rows-1].
   int32_t resume_rows = 0;
   int32_t resume_tokens[model::ops::kSessTok] = {};
+  // grammar (server/gram.h): the request's grammar id (0: unconstrained) and the tokens it has emitted so far
+  // (`token` is the last of them)
+  int32_t gram = 0;
+  uint32_t gram_n = 0;
 };
 constexpr uint32_t kCtlCancel = 1u;
 constexpr uint32_t kCtlPause = 1u << 31;

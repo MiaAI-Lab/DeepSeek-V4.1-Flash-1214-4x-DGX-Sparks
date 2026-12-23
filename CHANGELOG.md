@@ -2,6 +2,16 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased
+
+- **Constrained decoding: structured output and forced tool calls ([`docs/structured-output.md`](ds41f-4xgx10-switchless/docs/structured-output.md)). Not yet run on hardware: see [the runbook](ds41f-4xgx10-switchless/docs/structured-output-hardware-test.md).**
+  - OpenAI `response_format` (`json_schema`, `json_object`, and `regex` / `grammar` as extensions), `tool_choice` `required` / named, `parallel_tool_calls: false`, strict tools under `auto`; Anthropic `tool_choice` `any` / `tool`, `disable_parallel_tool_use`, `output_config.format`. The schema is also pasted into the prompt.
+  - Enforced by a grammar mask inside the sampler on every rank (xgrammar v0.2.8, mirrored matchers, no per-step traffic), as a skip predicate; drafts stay on (the host masks each verify row from the grammar state after the drafts before it) and the certified head selects its blocks over the allowed tokens.
+  - Protocol: SUBMIT flag 32 with a grammar section, a features word in HELLO_ENGINE, DONE reasons `GrammarError` and `GrammarInvalid`. The ranks' startup exchange changed (`kServerProtocol` 8 / 9): all ranks must run the same build.
+  - New settings: `GRAMMAR` (default 1), `DSGB10_GRAMMAR_THREADS`, `DSGB10_GRAMMAR_FORCE`, `DSGB10_GRAMMAR_CHECK`, `DSGB10_GRAMMAR_LOG`; the engine reads `tokenizer.json` beside its binary (installed by the service) or `--tokenizer`.
+  - The DSML stream parser now accepts the whitespace xgrammar's tool-call grammar allows between parameters and around non-string values.
+  - The build fetches xgrammar from GitHub at configure time.
+
 ## v1.9 (2026-12-23)
 
 - **Strictly lossless (0-ULP) TP=3 K3 prefill & decode acceleration (`ds41f-3xgx10-switchless/`, `start-tp3.sh`):**

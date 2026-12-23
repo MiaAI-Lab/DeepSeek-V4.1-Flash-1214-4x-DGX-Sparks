@@ -299,6 +299,28 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  // ---- Grammar masks (docs/structured-output.md; grammar/mask.h) ----
+  // grammar_on(): the engine has the mask ring (off with DSGB10_GRAMMAR=0: then nothing below may be used).
+  // mask_arm(true): every step launched from now is a step with constrained rows (StepIn::any_masked): its sampler
+  // waits until the host has published its masks, so EVERY such step needs mask_begin + mask_publish, also one whose
+  // tokens will be dropped (all rows -1). mask_arm(false): the steps launched from now read no mask (today's steps).
+  // mask_begin(n, &bits): step n's slot, every row unconstrained (-1) to start with; n is a step launched and not
+  // yet waited for, or next_step() (a step whose rows the host knows before its launch). The caller sets
+  // MaskHdr::row[r] and writes the masks into bits [kMaxRows][kMaskWords], then mask_publish(n, rows).
+  // mask_check(n, ...): DSGB10_GRAMMAR_CHECK=1, after wait(n): 0 when the device applied exactly the masks
+  // published (and no rank's hash differed), else the reason in *why.
+  // mask_stall(): the sampler's waits (ops::MaskStall).
+  bool grammar_on() const;
+  bool grammar_check() const;
+  void mask_arm(bool on);
+  bool mask_armed() const;
+  uint64_t next_step() const;
+  grammar::MaskHdr* mask_begin(uint64_t n, uint32_t** bits);
+  void mask_publish(uint64_t n, int rows);
+  void mask_cancel(uint64_t n);  // masks published for next_step() whose step was not launched after all
+  int mask_check(uint64_t n, std::string* why) const;
+  ops::MaskStall mask_stall() const;
+  uint64_t mask_missed() const;
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
   bool try_verified(uint64_t n, const SampleOut** out) const;

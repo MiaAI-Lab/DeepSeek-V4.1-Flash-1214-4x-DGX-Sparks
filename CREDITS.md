@@ -47,3 +47,8 @@ Imported from Mia's AI Lab's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://
 - **Eduardo Florencio:** authored `tools/validate/anthropiccheck.py` (Anthropic Messages API live validation).
 - **Alexbob0:** authored `tools/validate/end_of_turn.py` (end-of-turn / EOS termination check).
 - **Mia's AI Lab:** authored `tools/validate/prompt_reuse.py`, `validate.py`, `toolcheck.py`, `prefix_fanout.py`, `needle.py`, `client.py`, and `checklib.py`.
+
+## Constrained decoding (`engine/grammar/`, structured output and forced tool calls)
+
+- **xgrammar** (MLC AI, Apache-2.0): the grammar compiler and matcher, pinned to v0.2.8 and fetched at build time, including its DeepSeek-V4.1 DSML parameter style.
+- **TensorFold** (Mia's AI Lab, [`DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold), Apache-2.0): patch 0036's `tf_grammar.cc` and `tool_grammar.zig` are the model for the tokenizer set-up, the compile settings, the marker-spelling ban and the forced-text drafts.
