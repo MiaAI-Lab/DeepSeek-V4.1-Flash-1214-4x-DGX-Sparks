@@ -2121,6 +2121,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }
@@ -2147,6 +2148,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }
@@ -2252,6 +2254,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
+  fill_edits(in, b.slot, b.n);  // entry k's variant: its slot's
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
@@ -2269,6 +2272,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }
@@ -2288,6 +2292,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
     }
   for (int r = 0; r < kMaxRows; ++r) in.tokens[r] = 0, in.pos[r] = 0, in.slot[r] = slot0, in.sess[r] = 0;  // the device's
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
+  fill_edits(in, b.slot, b.n);  // entry k's variant: its slot's
   in.rows = 1;  // the device's
   in.nsess = b.n;
   in.step = (uint32_t)n;
@@ -2306,6 +2311,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }

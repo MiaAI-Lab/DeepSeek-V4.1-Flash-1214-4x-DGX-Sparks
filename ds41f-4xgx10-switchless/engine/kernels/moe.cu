@@ -13,6 +13,7 @@
 // moe_routed: both also run the router's selection themselves, from the gate's logits.
 #include "common/check.h"
 #include "kernels/common.cuh"
+#include "kernels/edit.h"
 #include "kernels/dsk.h"
 #include "model/v17_flags.h"
 #include "model/v18_flags.h"
@@ -3678,6 +3679,22 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 }
 
 size_t moe_rows_workspace_bytes() { return (size_t)(kWPicks + kWRows) * (kInter + kJB); }
+
+// Run-time refusal edits (kernels/edit.h): the shared expert's w2 input as the up kernels leave it. moe() / moe_routed()
+// with row budget RB (k_moe_up, k_moe_up_r16): slot RB * kTopK of hq [..][RB][kInter], hs at moe_hs_offset(M);
+// moe_rows() (k_moe_up_rg): slot kWPicks + m of hq [..][kInter], hs after kWPicks + kWRows slots.
+SharedH moe_shared_h(const void* ws, int M) {
+  if (M < 1 || M > kMaxRows) die("moe_shared_h: M=%d", M);
+  const uint8_t* hq = static_cast<const uint8_t*>(ws);
+  const size_t slot = (size_t)row_budget(M) * kTopK * row_budget(M);
+  return SharedH{hq + slot * kInter, hq + moe_hs_offset(M) + slot * kJB, (size_t)kInter, (size_t)kJB};
+}
+SharedH moe_rows_shared_h(const void* ws, int M) {
+  if (M < 1 || M > kWRows) die("moe_rows_shared_h: M=%d", M);
+  const uint8_t* hq = static_cast<const uint8_t*>(ws);
+  return SharedH{hq + (size_t)kWPicks * kInter, hq + (size_t)(kWPicks + kWRows) * kInter + (size_t)kWPicks * kJB,
+                 (size_t)kInter, (size_t)kJB};
+}
 
 #if DSGB10_RANKS == 8
 static bool g_compact56_ok[16] = {};

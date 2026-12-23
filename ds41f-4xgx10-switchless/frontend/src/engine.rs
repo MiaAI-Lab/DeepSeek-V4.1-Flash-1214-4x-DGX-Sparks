@@ -34,6 +34,9 @@ struct Inner {
     next_req: AtomicU64,
     generation_tokens: AtomicU64,
     info: watch::Sender<Option<HelloEngine>>,
+    /// HelloEngine::variants_loaded of the last HELLO (stock only before the first): kept while the
+    /// engine is down, so a request that waits for it is judged by what it served
+    variants: std::sync::atomic::AtomicU16,
 }
 
 #[derive(Clone)]
@@ -51,6 +54,7 @@ impl EngineClient {
             next_req: AtomicU64::new(1),
             generation_tokens: AtomicU64::new(0),
             info,
+            variants: std::sync::atomic::AtomicU16::new(1),
         });
         tokio::spawn(run(inner.clone()));
         EngineClient { inner }
@@ -59,6 +63,15 @@ impl EngineClient {
     /// The engine's HELLO while connected.
     pub fn info(&self) -> Option<HelloEngine> {
         self.inner.info.borrow().clone()
+    }
+
+    /// The refusal-edit variants the engine serves (bit v: variant v): from its HELLO while connected,
+    /// else the last HELLO's (stock only before the first).
+    pub fn variants_loaded(&self) -> u16 {
+        match self.info() {
+            Some(i) => i.variants_loaded(),
+            None => self.inner.variants.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) fn generation_tokens(&self) -> u64 {
@@ -162,16 +175,18 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         return Err(format!("engine speaks protocol version {}, we speak {VERSION}", hello.version));
     }
     eprintln!(
-        "engine: connected to {} ({}; context {}, vocab {}, eos {}, {} sessions)",
+        "engine: connected to {} ({}; context {}, vocab {}, eos {}, {} sessions; variants {})",
         inner.path.display(),
         hello.name,
         hello.max_context,
         hello.vocab_size,
         hello.eos_id,
-        hello.max_sessions
+        hello.max_sessions,
+        (0..16u8).filter(|v| hello.variants_loaded() >> v & 1 != 0).map(crate::protocol::variant_name).collect::<Vec<_>>().join(", ")
     );
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     inner.conn.lock().unwrap().tx = Some(tx);
+    inner.variants.store(hello.variants_loaded(), Ordering::Relaxed);
     inner.info.send_replace(Some(hello));
     let writer = tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
@@ -228,12 +243,13 @@ mod tests {
                 next_req: AtomicU64::new(1),
                 generation_tokens: AtomicU64::new(0),
                 info,
+                variants: std::sync::atomic::AtomicU16::new(1),
             });
             let client = EngineClient { inner: inner.clone() };
             let task = tokio::spawn(async move { connection(&inner, socket).await });
             let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
             assert!(matches!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::Hello { version: VERSION }));
-            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into() });
+            let hello = Frame::HelloEngine(HelloEngine { version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into(), features: 0 });
             peer.write_all(&hello.encode()).await.unwrap();
             assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
 

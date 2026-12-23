@@ -18,6 +18,8 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "kernels/edit.h"
+#include "model/edits.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -300,6 +302,54 @@ struct Model::Impl {
                   const uint8_t* s4 = nullptr);
   void cert_head(int R);
   ops::CertSample cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch, int max_r = 16) const;
+
+  // run-time refusal edits (docs/refusal-edits.md; edits.h, kernels/edit.h, edit_step.cu). With no edit file loaded
+  // nothing below is launched or captured: the steps are the unedited engine's.
+  struct Edits {
+    uint32_t loaded = 1;     // bit v: variant v is served (stock always)
+    uint64_t digest = 0;     // of the loaded files (every rank's must be rank 0's)
+    int sites[kVars] = {};   // per variant: the edited (layer, site) pairs, a row's count after a full pass
+    EditFile file[kVars];    // the parsed files (host)
+    dsk::EditSite attn[kLayers], shexp[kLayers];  // each layer's wo_b and shared-expert w2 sites (device tables)
+    std::vector<void*> bufs;
+    // DSGB10_EDIT_CHECK=1: graph steps count each row's corrections (cnt) against its variant (exp), rings by step;
+    // eager prefill calls count each (layer, site)'s corrected rows (pf_cnt [kLayers][2])
+    bool check = false;
+    uint32_t* cnt = nullptr;
+    int32_t* exp = nullptr;
+    uint32_t* pf_cnt = nullptr;
+    uint32_t *cnt_h = nullptr;
+    int32_t* exp_h = nullptr;
+    cudaEvent_t ev[ops::kOutSlots] = {};
+    bool pending[ops::kOutSlots] = {};
+    uint64_t steps = 0, rows = 0;  // checked
+    // and the values the shared expert's decode correction reads (kernels/edit.h edit_check_h): the prefill GEMM's
+    // activations in chk_ws, each step's results in chk ([kOutSlots][kEditHOut], a ring as cnt)
+    void* chk_ws = nullptr;
+    uint32_t* chk = nullptr;
+    uint32_t* chk_h = nullptr;
+    uint64_t h_rows = 0;
+    float h_max = 0.f;
+    bool pf_ffn[kLayers] = {};     // the prefill call ran layer L's MoE (its shared expert)
+  } ed;
+  int32_t slot_edit[kMaxSlots] = {};  // the variant of the session each slot holds (Model::set_slot_edits)
+  int32_t pf_var = 0;                 // the variant of the prefill call in progress: its slot's
+  bool edits_any() const { return ed.loaded != 1; }
+  void load_edits(const std::string* paths);
+  void fill_edits(ops::StepIn& in, const int* sess_slot, int nsess);  // StepIn::edit_var from the sessions' slots
+  dsk::EditRows edit_step_rows(int row0 = 0) const;  // a graph step's rows: their variants from in_d
+  // graph steps (model.cu attention / ffn): wo_b's partial (x: this rank's input slice oq/os) and the MoE partial
+  void edit_attn_step(int L, int R);
+  void edit_shared_step(int L, int r0, int m, const dsk::SharedH& h);
+  const dsk::EditHook* edit_shared_hook(int L, bool step);  // moe_prefill's shout (step: rows from in_d), or null
+  void edit_expect_step();    // forward_body: the debug check's expected variants
+  void edit_check_launch(uint64_t n);  // after step n's launch (debug): its counts to the host
+  void edit_check_wait(uint64_t n);    // wait(n) (debug): the counts against the variants
+  // eager prefill calls (prefill.cu): the call's variant is pf_var
+  void pf_edit_begin();
+  void pf_edit_end(int l0, int l1, bool replay, bool rows);  // rows: this rank owned rows of the call
+  void pf_edit_wob(int L, int k, bf16* y, int rows, const uint8_t* xq, const uint8_t* xs);  // input slice k's partial
+  void pf_edit_attn_out(int L, bf16* sub, int rows);  // the summed attention output (projections)
 
   Impl(int r, const Options& op);
   ~Impl();

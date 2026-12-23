@@ -11,6 +11,7 @@ add_library(dsk_kernels STATIC
   prefill_index.cu
   prefill_comp.cu
   prefill_mhc.cu
+  edit.cu
 )
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 

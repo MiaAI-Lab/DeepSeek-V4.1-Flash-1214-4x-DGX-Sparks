@@ -68,6 +68,14 @@ if [[ "$TP_RANKS" == 8 && "$WEIGHTS_SUBDIR" != *-tp8 ]]; then
   WEIGHTS_SUBDIR+="-tp8"
 fi
 
+# --- Run-time refusal edits (ds41f-4xgx10-switchless/docs/refusal-edits.md): variants chosen per request --------------
+# One set of stock weights serves each variant whose edit file is set; a request picks one by model name
+# ("$MODEL_NAME-stock", "-ablit", "-derisked"; a name without a suffix gets DEFAULT_VARIANT). Paths are on rank 0
+# (relative to ds41f-4xgx10-switchless/); start.sh copies them to every rank. Needs DERISKED=0 (the stock checkpoint).
+: "${EDIT_ABLIT_FILE:=}"            # empty = off; tools/edits/data/ablit-mrfakename-3c7192a4.dsedit (mrfakename's abliteration)
+: "${EDIT_DERISKED_FILE:=}"         # empty = off; tools/edits/data/derisked-blackfrost-492de513.dsedit (Blackfrost's DERISKED)
+: "${DEFAULT_VARIANT:=stock}"       # stock | ablit | derisked (its edit file must be set)
+
 # --- Endpoint ---------------------------------------------------------------------------------------------------------
 : "${PORT:=8888}"
 : "${API_KEY_FILE:=none}"           # none = unauthenticated LAN serving; or path to a mode-600 key file

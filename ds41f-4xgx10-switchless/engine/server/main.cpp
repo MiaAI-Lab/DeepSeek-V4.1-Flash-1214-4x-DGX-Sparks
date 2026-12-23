@@ -96,6 +96,10 @@
 //   --slots N: N session slots (docs/batching.md, B2): live sessions' states side by side, every step through
 //   the attention kernels' slot tables (serve: N requests decode together); --slot S: the golden modes run
 //   in slot S (the same bits in any slot)
+//   --edit-ablit FILE, --edit-derisked FILE (serve): the run-time refusal edits' files (docs/refusal-edits.md,
+//   tools/edits/; {rank} and ~/ as in the paths above): requests may then choose those variants per request; the
+//   stock rows' bits are unchanged. Every rank must hold the same files (checked at the start). DSGB10_EDIT_CHECK=1
+//   counts every row's corrections against its variant's (debug)
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -124,6 +128,7 @@
 
 #include "comm/ring.h"
 #include "model/batch_cost.h"
+#include "model/edits.h"
 #include "common/check.h"
 #include "common/keepfile.h"
 #include "dspark/dspark.h"
@@ -389,6 +394,9 @@ struct Args {
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
+  // run-time refusal edits (docs/refusal-edits.md): --edit-ablit FILE, --edit-derisked FILE (DSEDIT v1,
+  // tools/edits/), each rank's own copy ({rank}, ~/ as the other paths); [0] (stock) unused, empty: not loaded
+  std::string edit[model::kVars];
   int spec_drafts = -1;  // blk7: -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
   float spec_thresh = -1.f;
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
@@ -417,6 +425,8 @@ Args parse(int argc, char** argv) {
     else if (s == "--golden") a.golden = val();
     else if (s == "--weights") a.weights = val();
     else if (s == "--draft-weights") a.draft_weights = val();
+    else if (s == "--edit-ablit") a.edit[model::kVarAblit] = val();
+    else if (s == "--edit-derisked") a.edit[model::kVarDerisked] = val();
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
@@ -582,6 +592,8 @@ Args parse(int argc, char** argv) {
   };
   path(a.weights, me.weights, "WEIGHTS", "--weights");
   if (!a.draft_weights.empty()) a.draft_weights = comm::fleet_path(a.draft_weights, a.rank);
+  for (std::string& e : a.edit)
+    if (!e.empty()) e = comm::fleet_path(e, a.rank);
   if (const char* v = std::getenv("DSGB10_ENGRAM_RAM")) a.engram_ram = std::atoi(v) != 0;
   if (!a.no_engram) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
@@ -765,6 +777,8 @@ uint64_t run_id(const Args& a) {
   };
   file(a.weights);
   if (!a.draft_weights.empty()) file(a.draft_weights);
+  for (int v = 1; v < model::kVars; ++v)  // run-time refusal edits: a kept session is its variant's file's
+    if (!a.edit[v].empty()) h = keepfile::fnv(&v, sizeof v, h), file(a.edit[v]);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
@@ -974,6 +988,26 @@ int main(int argc, char** argv) {
         die("rank %d: post-bind capability mismatch (rank 0 0x%x, rank %d 0x%x; head_coded/cert must agree across ranks)",
             a.rank, all[0], r, all[r]);
     }
+  }
+  // Run-time refusal edits (docs/refusal-edits.md): every rank reads its copies of the variants' files and must hold
+  // rank 0's (the same variants, the same bytes), before any graph is captured
+  {
+    m.load_edits(a.edit);
+    struct {
+      uint64_t digest;
+      uint32_t loaded, pad;
+    } mine{m.edits_digest(), m.edits_loaded(), 0}, all[comm::kRanks];
+    ring.allgather_host(&mine, all, sizeof mine);
+    for (int r = 1; r < comm::kRanks; ++r)
+      if (all[r].loaded != all[0].loaded || all[r].digest != all[0].digest)
+        die("rank %d: refusal-edit files differ from rank 0's (rank 0: variants 0x%x digest %016llx; rank %d: 0x%x "
+            "%016llx): give every rank the same --edit-ablit / --edit-derisked files",
+            a.rank, all[0].loaded, (unsigned long long)all[0].digest, r, all[r].loaded,
+            (unsigned long long)all[r].digest);
+    if (a.rank == 0 && m.edits_loaded() != 1)
+      std::printf("edits: variants served: stock%s%s; the ranks' files agree (digest %016llx)\n",
+                  m.edits_loaded() >> model::kVarAblit & 1 ? ", ablit" : "",
+                  m.edits_loaded() >> model::kVarDerisked & 1 ? ", derisked" : "", (unsigned long long)m.edits_digest());
   }
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;

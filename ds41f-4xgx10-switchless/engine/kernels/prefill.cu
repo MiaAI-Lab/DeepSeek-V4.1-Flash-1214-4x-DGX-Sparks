@@ -17,6 +17,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "kernels/common.cuh"
+#include "kernels/edit.h"
 #include "kernels/dsk.h"
 #include "kernels/prefill_attn.h"
 #include "model/v17_flags.h"
@@ -4016,12 +4017,24 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
 }
 
 void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
-                      const MoeWeights& w, void* ws, cudaStream_t st) {
+                      const MoeWeights& w, void* ws, cudaStream_t st, const EditHook* edit) {
   const MoePWs b = carve(ws, M_full, E);
   gemm_fp8_swiglu_p(xq + (size_t)row_off * kDimP, xs + (size_t)row_off * (kDimP / 32), M_slice, w.sh_w1, w.sh_s1,
                     w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);
   const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout + (size_t)row_off * kDimP, kDimP};
   gemm_fp8_p(b.shq, b.shs, M_slice, &sh2, 1, kInterP, st);
+  if (edit) {  // run-time refusal edits: the slice's rows of the shared expert's output (kernels/edit.h)
+    EditRows rows = edit->rows;
+    rows.row0 += row_off;
+    edit_rows_bf16(b.shout + (size_t)row_off * kDimP, kDimP, M_slice, edit->site, rows, true, nullptr, nullptr, 0, 0, st);
+  }
+}
+
+void moe_shared_h_check(const uint8_t* xq, const uint8_t* xs, int M, int E, const MoeWeights& w, void* ws,
+                        const SharedH& h, const EditRows& rows, uint32_t* out, cudaStream_t st) {
+  const MoePWs b = carve(ws, M, E);
+  gemm_fp8_swiglu_p(xq, xs, M, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, st);
+  edit_check_h(h, b.shq, b.shs, M, rows, out, st);
 }
 
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm) {
@@ -4590,6 +4603,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
     gemm_fp8_swiglu_p(xq, xs, M, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, s2);
     const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout, kDimP};
     gemm_fp8_p(b.shq, b.shs, M, &sh2, 1, kInterP, s2);
+    if (cfg.edit)  // run-time refusal edits (kernels/edit.h): before the combine (or DMR) adds the shared output
+      edit_rows_bf16(b.shout, kDimP, M, cfg.edit->site, cfg.edit->rows, true, nullptr, nullptr, 0, 0, s2);
     if (fork) CUDA_CHECK(cudaEventRecord(ev[1], cfg.side));
   }
   if (cfg.phases & 1) {

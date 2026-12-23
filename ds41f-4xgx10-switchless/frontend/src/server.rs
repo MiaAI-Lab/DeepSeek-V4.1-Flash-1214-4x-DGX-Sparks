@@ -13,7 +13,7 @@ use crate::encoding::{
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
+use crate::protocol::{flags_with_variant, variant_name, DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED, VARIANT_NAMES};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -74,6 +74,40 @@ pub struct ServerConfig {
     pub table_max_sessions: usize,
     /// Maximum aggregate token IDs held across the frontend prefix-reuse table (--table-tokens).
     pub table_max_tokens: usize,
+    /// The refusal-edit variant (protocol.rs VARIANT_*) of a request whose model name has no variant
+    /// suffix (--default-variant; docs/refusal-edits.md).
+    pub default_variant: u8,
+}
+
+/// The variant a model name names: a name ending (case-insensitively) in `-stock`, `-ablit` or
+/// `-derisked`, whatever comes before it (LiteLLM aliases send other bases); None for any other name.
+pub fn variant_suffix(model: &str) -> Option<u8> {
+    let lower = model.to_ascii_lowercase();
+    VARIANT_NAMES.iter().position(|v| lower.len() > v.len() + 1 && lower.ends_with(v) && lower[..lower.len() - v.len()].ends_with('-')).map(|v| v as u8)
+}
+
+/// A request's variant: its model name's suffix, else the default (also with no name at all).
+pub fn resolve_variant(model: Option<&str>, default: u8) -> u8 {
+    model.and_then(variant_suffix).unwrap_or(default)
+}
+
+/// The name a variant is served under: the base for the default variant, else `<base>-<variant>`.
+pub fn canonical_model(base: &str, variant: u8, default: u8) -> String {
+    if variant == default {
+        base.to_string()
+    } else {
+        format!("{base}-{}", variant_name(variant))
+    }
+}
+
+/// A request for a variant the engine does not serve (`loaded`: bit v, variant v): 400.
+pub(crate) fn check_variant(variant: u8, loaded: u16) -> Result<(), ApiError> {
+    if loaded >> variant & 1 != 0 {
+        return Ok(());
+    }
+    let have: Vec<String> = (0..16u8).filter(|v| loaded >> v & 1 != 0).map(variant_name).collect();
+    let msg = format!("variant {} is not loaded on this server (loaded: {})", variant_name(variant), have.join(", "));
+    Err(ApiError { param: Some("model".into()), code: Some("model_not_found".into()), ..ApiError::bad_request(msg) })
 }
 
 /// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
@@ -136,6 +170,8 @@ pub struct App {
     eos_id: Option<u32>,
     dsml_id: Option<u32>,
     counter: AtomicU64,
+    /// requests submitted, by refusal-edit variant
+    variant_requests: [AtomicU64; 16],
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
     context_tokens: Arc<AtomicU64>,
@@ -171,6 +207,7 @@ impl App {
             eos_id,
             dsml_id,
             counter: AtomicU64::new(0),
+            variant_requests: Default::default(),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
         })
@@ -279,17 +316,21 @@ pub(crate) struct ApiError {
     pub(crate) kind: String,
     pub(crate) message: String,
     pub(crate) retry_after: Option<u64>,
+    /// OpenAI's `param` and `code` when set (else null and the status)
+    pub(crate) param: Option<String>,
+    pub(crate) code: Option<String>,
 }
 
 impl ApiError {
     pub(crate) fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
-        ApiError { status, kind: kind.to_string(), message: message.into(), retry_after: None }
+        ApiError { status, kind: kind.to_string(), message: message.into(), retry_after: None, param: None, code: None }
     }
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
     }
     pub(crate) fn json(&self) -> Value {
-        json!({"error": {"message": self.message, "type": self.kind, "param": null, "code": self.status.as_u16()}})
+        let code = self.code.as_ref().map_or(json!(self.status.as_u16()), |c| json!(c));
+        json!({"error": {"message": self.message, "type": self.kind, "param": self.param, "code": code}})
     }
     /// The Anthropic error body: its error types follow the status, as Anthropic's own do.
     pub(crate) fn anthropic_json(&self) -> Value {
@@ -461,6 +502,10 @@ tensorfold:request_decode_seconds_count {}\n\
             info.max_context
         ));
     }
+    body.push_str("# TYPE dsfront:requests_variant_total counter\n");
+    for (v, name) in VARIANT_NAMES.iter().enumerate() {
+        body.push_str(&format!("dsfront:requests_variant_total{{variant=\"{name}\"}} {}\n", app.variant_requests[v].load(Ordering::Relaxed)));
+    }
     (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -471,13 +516,31 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let max_len = app.engine.info().map(|i| i.max_context);
     // OpenAI's list, with the fields of Anthropic's beside them (type, display_name, created_at; has_more,
     // first_id, last_id), so that either kind of client reads it
-    let name = &app.cfg.model_name;
-    let body = json!({"object": "list", "data": [{
-        "id": name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": name, "max_model_len": max_len,
-        "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"}],
-        "has_more": false, "first_id": name, "last_id": name});
+    let names = model_names(&app.cfg.model_name, app.cfg.default_variant, app.engine.variants_loaded());
+    let data: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"id": name, "object": "model", "created": 0, "owned_by": "dsgb10",
+            "root": name, "max_model_len": max_len,
+            "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"}))
+        .collect();
+    let body = json!({"object": "list", "data": data,
+        "has_more": false, "first_id": names.first(), "last_id": names.last()});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+}
+
+/// What /v1/models lists: the base name (when the default variant is loaded), then `<base>-<variant>`
+/// for every loaded variant, stock's included.
+pub fn model_names(base: &str, default: u8, loaded: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    if loaded >> default & 1 != 0 {
+        out.push(base.to_string());
+    }
+    for (v, name) in VARIANT_NAMES.iter().enumerate() {
+        if loaded >> v & 1 != 0 {
+            out.push(format!("{base}-{name}"));
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ request → prompt
@@ -505,6 +568,10 @@ pub struct Prepared {
     pub ignore_eos: bool,
     /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
     pub images: Vec<Value>,
+    /// the refusal-edit variant (protocol.rs VARIANT_*) its model name selects, and that variant's name
+    /// (`canonical_model`), which the answer carries
+    pub variant: u8,
+    pub model: String,
     /// vision: this request's share of the image rows in flight (`hold_image_rows`), given back when
     /// the request ends, however it ends; None for text
     pub rows_held: Option<crate::vision::RowsHeld>,
@@ -716,6 +783,7 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
 
 pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
+    let variant = resolve_variant(r.get("model").and_then(Value::as_str), cfg.default_variant);
     let msgs = r.get("messages").and_then(Value::as_array).ok_or("messages must be a list")?;
     if msgs.is_empty() {
         return Err("messages must not be empty".into());
@@ -856,6 +924,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
         images,
         rows_held: None,
+        variant,
+        model: canonical_model(&cfg.model_name, variant, cfg.default_variant),
     })
 }
 
@@ -1262,6 +1332,7 @@ impl Drop for PlanGuard {
 
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
+    check_variant(p.variant, app.engine.variants_loaded())?;  // the HELLO's variants (the last one while the engine is down)
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
@@ -1273,6 +1344,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
         let parts = p.prediction.clone();
+        let variant = p.variant;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
@@ -1289,10 +1361,10 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
             let (plan, released) = if special_spans.is_some() {
                 let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan_ids(ids)
+                t.plan_ids_variant(ids, variant)
             } else {
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_variant(&text, &app2.tok, app2.cfg.tokenize_threads, variant)
             };
             // The blocking task can outlive its caller, so release evictions here after unlocking.
             for s in released {
@@ -1343,6 +1415,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         images: None,
         prediction,
     };
+    let submit = Submit { flags: flags_with_variant(submit.flags, p.variant), ..submit };  // refusal-edit variant
+    app.variant_requests[p.variant as usize & 15].fetch_add(1, Ordering::Relaxed);
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
@@ -1425,10 +1499,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         let app2 = app.clone();
         let text = p.prompt.clone();
         let want = spans.clone();
+        let variant = p.variant;
         tokio::task::spawn_blocking(move || {
             let (plan, released) = {
                 let mut t = app2.sessions.lock().unwrap();
-                t.plan_images(&text, &app2.tok, &want, &ids)
+                t.plan_images_variant(&text, &app2.tok, &want, &ids, variant)
             };
             for s in released {
                 app2.engine.release(s);
@@ -1474,6 +1549,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
+    let submit = Submit { flags: flags_with_variant(submit.flags, p.variant), ..submit };  // refusal-edit variant
+    app.variant_requests[p.variant as usize & 15].fetch_add(1, Ordering::Relaxed);
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
@@ -1556,6 +1633,8 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
     let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
+    // a variant the engine does not serve (its last HELLO; stock only before the first): 400 at once
+    check_variant(p.variant, app.engine.variants_loaded())?;
     hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
@@ -1611,7 +1690,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
         Err(e) => return e.response(),
     };
     if p.stream {
-        let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
+        let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone(), model: p.model.clone() };
         return stream(app, p, req, pass, received_at, wire);
     }
     let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
@@ -1621,7 +1700,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
     dump(&app, &req, &p, &gen);
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
-    let model = app.cfg.model_name.clone();
+    let model = p.model.clone();
     // non-streaming
     let (deltas, End { finish, usage, .. }) = match collect(&mut gen).await {
         Ok(x) => x,
@@ -1684,6 +1763,8 @@ pub(crate) trait Wire: Send + 'static {
 /// OpenAI's chat.completion.chunk stream, ended by `[DONE]`.
 struct OpenAiWire {
     app: Arc<App>,
+    /// the variant's name (Prepared::model)
+    model: String,
     id: String,
     created: u64,
     include_usage: bool,
@@ -1691,7 +1772,7 @@ struct OpenAiWire {
 
 impl OpenAiWire {
     fn chunk(&self, delta: Value, logprobs: Value, finish: Option<&str>) -> Event {
-        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.app.cfg.model_name,
+        let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
                        "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish}]});
         Event::default().data(v.to_string())
     }
@@ -1729,7 +1810,7 @@ impl Wire for OpenAiWire {
         let mut events = vec![self.chunk(json!({}), Value::Null, Some(end.finish.as_str()))];
         if self.include_usage {
             let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
-                           "model": self.app.cfg.model_name, "choices": [], "usage": end.usage.json()});
+                           "model": self.model, "choices": [], "usage": end.usage.json()});
             events.push(Event::default().data(v.to_string()));
         }
         events.push(Event::default().data("[DONE]"));
@@ -2034,6 +2115,7 @@ pub(crate) mod tests {
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
             table_max_sessions: 256,
             table_max_tokens: 16 << 20,
+            default_variant: 0,
         }
     }
 
@@ -2653,5 +2735,102 @@ pub(crate) mod tests {
         server.abort();
         let text = String::from_utf8_lossy(&reply);
         assert!(text.starts_with("HTTP/1.1 408"), "expected 408, got {text:?}");
+    }
+
+    #[test]
+    fn model_names_select_variants() {
+        for (name, v) in [("m", 0), ("m-ablit", 1), ("M-ABLIT", 1), ("litellm/other-base-derisked", 2), ("x-Stock", 0),
+                          ("gpt-4o", 0), ("ablit", 0), ("-ablit", 0), ("mablit", 0), ("m-ablit-x", 0)] {
+            assert_eq!(resolve_variant(Some(name), 0), v, "{name}");
+        }
+        assert_eq!(resolve_variant(None, 2), 2);
+        assert_eq!(resolve_variant(Some("deepseek"), 1), 1, "no suffix: the default");
+        assert_eq!(resolve_variant(Some("deepseek-stock"), 1), 0, "an explicit suffix beats the default");
+        assert_eq!(canonical_model("m", 0, 0), "m");
+        assert_eq!(canonical_model("m", 1, 0), "m-ablit");
+        assert_eq!(canonical_model("m", 1, 1), "m");
+        assert_eq!(canonical_model("m", 0, 1), "m-stock");
+        assert_eq!(model_names("m", 0, 0b1), ["m", "m-stock"]);
+        assert_eq!(model_names("m", 0, 0b111), ["m", "m-stock", "m-ablit", "m-derisked"]);
+        assert_eq!(model_names("m", 2, 0b011), ["m-stock", "m-ablit"], "a default that is not loaded is not listed");
+        let p = prepare(&ServerConfig { default_variant: 1, ..cfg() }, &json!({"model": "foo-derisked", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        assert_eq!((p.variant, p.model.as_str()), (2, "m-derisked"));
+        assert!(check_variant(0, 1).is_ok() && check_variant(2, 0b101).is_ok());
+        let e = check_variant(1, 0b101).unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        let v = e.json();
+        assert_eq!((v["error"]["type"].as_str(), v["error"]["param"].as_str(), v["error"]["code"].as_str()), (Some("invalid_request_error"), Some("model"), Some("model_not_found")));
+        assert!(v["error"]["message"].as_str().unwrap().contains("variant ablit is not loaded on this server (loaded: stock, derisked)"));
+        assert_eq!(e.anthropic_json()["error"]["type"], "invalid_request_error");
+        // other errors keep their shape
+        assert_eq!(ApiError::bad_request("x").json()["error"]["code"], 400);
+    }
+
+    /// Refusal-edit variants end to end: the mock engine serving stock and ablit, the front-end's
+    /// routes in front of it. The mock marks a variant's reply with `[variant <name>]`.
+    #[tokio::test]
+    async fn variants_end_to_end_with_the_mock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let vocab: std::collections::HashMap<_, _> =
+            crate::tokenizer::bytes_to_unicode().into_iter().enumerate().map(|(id, c)| (c.to_string(), id)).collect();
+        let tok = Arc::new(Tokenizer::from_json(&json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": []}).to_string()).unwrap());
+        let sock = std::env::temp_dir().join(format!("dsfront-variants-{}.sock", std::process::id()));
+        let mcfg = crate::mock::MockConfig { socket: sock.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 16, variants: 0b011 };
+        let mock = tokio::spawn(crate::mock::run(mcfg));
+        for _ in 0..200 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let engine = EngineClient::start(sock.clone());
+        let hello = engine.wait_connected(Duration::from_secs(5)).await.expect("the mock answers HELLO");
+        assert_eq!(hello.variants_loaded(), 0b011);
+        let app = App::new(cfg(), tok, engine);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let service = router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(l, service).await.unwrap() });
+        let call = |method: &'static str, path: &'static str, body: Value| async move {
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!("{method} {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(body.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            s.read_to_end(&mut reply).await.unwrap();
+            let reply = String::from_utf8_lossy(&reply).to_string();
+            let status: u16 = reply.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let v: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap_or(Value::Null);
+            (status, v)
+        };
+        let (st, v) = call("GET", "/v1/models", Value::Null).await;
+        assert_eq!(st, 200);
+        let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["m", "m-stock", "m-ablit"]);
+        let chat = |model: &str| json!({"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": "hello there"}]});
+        for (model, want, marked) in [("m-ablit", "m-ablit", true), ("m", "m", false), ("proxy/alias-ABLIT", "m-ablit", true), ("m-stock", "m", false)] {
+            let (st, v) = call("POST", "/v1/chat/completions", chat(model)).await;
+            assert_eq!(st, 200, "{model}: {v}");
+            assert_eq!(v["model"], want, "{model}");
+            let text = v["choices"][0]["message"]["content"].as_str().unwrap();
+            assert_eq!(text.contains("[variant ablit]"), marked, "{model}: {text}");
+        }
+        let (st, v) = call("POST", "/v1/chat/completions", chat("m-derisked")).await;
+        assert_eq!(st, 400);
+        assert_eq!((v["error"]["code"].as_str(), v["error"]["param"].as_str()), (Some("model_not_found"), Some("model")));
+        let msgs = |model: &str| json!({"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": "hello there"}]});
+        let (st, v) = call("POST", "/v1/messages", msgs("claude-x-derisked")).await;
+        assert_eq!(st, 400, "{v}");
+        assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("invalid_request_error")));
+        let (st, v) = call("POST", "/v1/messages", msgs("claude-x-ablit")).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["model"], "m-ablit");
+        assert!(v["content"][0]["text"].as_str().unwrap().contains("[variant ablit]"), "{v}");
+        let (st, v) = call("POST", "/v1/messages", msgs("claude-sonnet")).await;
+        assert_eq!((st, v["model"].as_str()), (200, Some("claude-sonnet")), "a name without a suffix comes back as sent");
+        server.abort();
+        mock.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }

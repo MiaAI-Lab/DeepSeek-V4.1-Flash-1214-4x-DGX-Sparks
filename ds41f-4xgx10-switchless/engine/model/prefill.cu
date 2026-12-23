@@ -623,6 +623,9 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
                              const float* pre, bf16* out, int nL, int nh, float* pre_out, float* post_out,
                              float* comb_out) {
   Prefill& p = *pf;
+  // run-time refusal edits: an attention output (nh 1: the boundary before layer nL's FFN) is whole here, this rank's
+  // rows of it; the projections apply once, on it (edit_step.cu). sub is p.sub, which nothing else reads before.
+  if (nh == 1 && sub) pf_edit_attn_out(nL, const_cast<bf16*>(sub), M);
   dsk::HcBoundary b;
   b.sub = U(sub), b.res = U(res), b.post = post, b.comb = comb, b.pre = pre, b.y = U(out);
   b.x_out = U(p.yraw);
@@ -1106,6 +1109,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
               const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                      p.part + (size_t)k * Q * kDim, kDim};
               dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+              pf_edit_wob(L, k, p.part + (size_t)k * Q * kDim, n, p.oq, p.os);  // run-time refusal edits
             }
           } else {
             static const bool pf_sum4_fuse =
@@ -1127,11 +1131,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                   const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart,
                                          g.sob + (size_t)k * (kDim / 32) * (kOPart / 32), p.sub, kDim};
                   dsk::gemm_fp8_sum4_p(p.oq, p.os, n, bseg, kOPart, p.part, (size_t)Q * kDim, st);
+                  pf_edit_wob(L, k, p.sub, n, p.oq, p.os);  // run-time refusal edits: the last slice's share, on the sum
                 }
               } else {
                 const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                        p.part + (size_t)k * Q * kDim, kDim};
                 dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+                pf_edit_wob(L, k, p.part + (size_t)k * Q * kDim, n, p.oq, p.os);  // run-time refusal edits
               }
             }
             if (!fuse_s4) dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
@@ -1151,6 +1157,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
           const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                  p.part + (size_t)k * Q * kDim, kDim};
           dsk::gemm_fp8_p(p.oq, p.os, n, &bseg, 1, kOPart, st);
+          pf_edit_wob(L, k, p.part + (size_t)k * Q * kDim, n, p.oq, p.os);  // run-time refusal edits
         }
         dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
         if (prof) pev_rec(4, st);
@@ -1206,6 +1213,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                           p.part + (size_t)k * Q * kDim, kDim};
     dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
+    pf_edit_wob(L, k, p.part + (size_t)k * Q * kDim, n, xq, xs);  // run-time refusal edits
   };
   if (n > 0) wob(rank, p.oq + (size_t)r0 * kOPart, p.os + (size_t)r0 * (kOPart / 32));
   rs_join(p, st);
@@ -1219,6 +1227,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
 }
 
 void Model::Impl::attention_p_pair(int L, int s0, int M0, int s1, int M1) {
+  if (pf_var) die("prefill: a two-session pair with a refusal edit (serve pairs stock sessions only)");
   NVTX_RANGE("attn_pair L%02d", L);
   const int u0 = unit_of[s0], u1 = unit_of[s1];
   Prefill& p = *pf;
@@ -1332,6 +1341,7 @@ void Model::Impl::local_wob_rs_p(int L, int M, bool do_rs_join, bool prof) {
   const int Q = p.rq, n = p.n;
   const dsk::Fp8Seg bseg{w.wob, w.sob, p.part, kDim};
   dsk::gemm_fp8_p(p.oq, p.os, M, &bseg, 1, kOPart, st);
+  pf_edit_wob(L, rank, p.part, M, p.oq, p.os);  // run-time refusal edits: this rank's slice, every row's partial
   if (M < kRanks * Q) {
     CUDA_CHECK(cudaMemsetAsync(p.part + (size_t)M * kDim, 0,
                                (size_t)(kRanks * Q - M) * kDim * sizeof(bf16), st));
@@ -1356,6 +1366,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
   const int Q = p.rq, r0 = p.r0, n = p.n;
   dsk::MoePCfg mc;
   mc.dmr = dsk::moe_down_p24a_dmr_can(ch, M, Q, &mc.hq_perm);
+  mc.edit = edit_shared_hook(L, false);  // run-time refusal edits: the shared expert's output (null: stock)
   const PfWoPlan plan = resolve_pf_wo_plan(p.toa, L, -1, M, Q, n, ch.cap, p.cap, has_wave_probe(opt.wave_probe, L),
                                            bos2 >= 0);
   bool do_last39 = false;
@@ -1374,6 +1385,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
       const int nh = std::max(0, std::min(Qh, n - off));
       const size_t ag_base = (size_t)h * Mh + (size_t)rank * Qh;
       if (nh > 0) {
+        pf_edit_attn_out(L, p.sub + (size_t)off * kDim, nh);  // run-time refusal edits: the half's attention output
         dsk::HcBoundary b;
         b.sub = U(p.sub + (size_t)off * kDim);
         b.res = U(p.x + (size_t)off * kHcDim);
@@ -1453,6 +1465,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
         const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                p.part + part_base * kDim, kDim};
         dsk::gemm_fp8_p(p.oq + oq_base * kOPart, p.os + oq_base * (kOPart / 32), nh, &bseg, 1, kOPart, st);
+        pf_edit_wob(L, k, p.part + part_base * kDim, nh, p.oq + oq_base * kOPart, p.os + oq_base * (kOPart / 32));
       }
       constexpr int kl = kRanks - 1;
       const size_t last_oq_base = (size_t)kl * n + off;
@@ -1460,6 +1473,8 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
                              p.sub + (size_t)off * kDim, kDim};
       dsk::gemm_fp8_sum4_p(p.oq + last_oq_base * kOPart, p.os + last_oq_base * (kOPart / 32), nh, bseg, kOPart,
                            p.part + (size_t)off * kDim, (size_t)Q * kDim, st);
+      pf_edit_wob(L, kl, p.sub + (size_t)off * kDim, nh, p.oq + last_oq_base * kOPart,
+                  p.os + last_oq_base * (kOPart / 32));  // run-time refusal edits
     };
     auto run_wo_half = [&](int h) {
       const PLayer& g = p.pl[L];
@@ -1476,6 +1491,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
         const dsk::Fp8Seg bseg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                                p.part + (size_t)k * Qh * kDim, kDim};
         dsk::gemm_fp8_p(p.oq, p.os, Qh, &bseg, 1, kOPart, st);
+        pf_edit_wob(L, k, p.part + (size_t)k * Qh * kDim, Qh, p.oq, p.os);  // run-time refusal edits
       }
       dsk::sum4_bf16_p(p.part, (size_t)Qh * kDim, (size_t)Qh * kDim, p.sub + (size_t)off * kDim, st);
     };
@@ -1487,6 +1503,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
                              p.sub + (size_t)off * kDim, kDim};
       dsk::gemm_fp8_sum4_p(p.oq + (size_t)off * kOPart, p.os + (size_t)off * (kOPart / 32), Qh, bseg, kOPart,
                            p.part + (size_t)off * kDim, (size_t)Q * kDim, st);
+      pf_edit_wob(L, k, p.sub + (size_t)off * kDim, Qh, p.oq + (size_t)off * kOPart, p.os + (size_t)off * (kOPart / 32));
     };
     if (plan.grouped_pq) run_wo_grouped_pq_half(0);
     else if (plan.legacy_wo) run_wo_half(0);
@@ -1505,12 +1522,12 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
     if (prof) pev_rec(6, st);
     cs_after(p, st, 1);
     launch_ag(1);
-    dsk::moe_shared_slice(p.yq, p.ys, M, Mh, 0, kExperts, w.moe, p.moe_ws, st);
+    dsk::moe_shared_slice(p.yq, p.ys, M, Mh, 0, kExperts, w.moe, p.moe_ws, st, mc.edit);
     rs_join(p, st);  // ag(B) done; p.cs now free for sh(B) overlapped with FULL-M bkt+up!
     if (prof) pev_rec(7, st);
     // 3. Launch sh(B) on p.cs overlapped with FULL-M bkt+up on st (zero up split!)
     cs_after(p, st, 2);
-    dsk::moe_shared_slice(p.yq, p.ys, M, M - Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs);
+    dsk::moe_shared_slice(p.yq, p.ys, M, M - Mh, Mh, kExperts, w.moe, p.moe_ws, p.cs, mc.edit);
     mc.phases = 1 | 4;
     mc.side = nullptr;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
@@ -1600,6 +1617,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
                                  cudaMemcpyDeviceToDevice, st));
     }
     dsk::MoePCfg cmc{};
+    cmc.edit = mc.edit;
     dsk::moe_prefill(p.yq, p.ys, term_n, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, cmc);
     comm::allreduce_f32(ch, p.ymoe, p.ysum, (size_t)term_n * kDim, st);
     ops::f32_to_bf16(p.ysum, p.sub, term_n * kDim, st);
@@ -1703,6 +1721,7 @@ bool Model::Impl::ffn_p(int L, int M, int bos2, bool allow_pre_engram, const int
 void Model::Impl::ffn_front_ab_p(int L, int M, bool leave_ag1_async, const uint8_t* sh0_yq, const uint8_t* sh0_ys,
                                  int sh0_M0, int sh0_M1) {
   NVTX_RANGE("ffn_front L%02d", L);
+  if (pf_var) die("prefill: the paired path has no refusal-edit hooks (prefill() splits an edited chunk)");
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
@@ -1986,6 +2005,8 @@ static int paired_split_m0(int M, int cap) {
 
 uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snap_pos) {
   NVTX_RANGE("chunk_paired a=%d M=%d%s", a, M, sp ? " sample" : "");
+  pf_var = slot_edit[cur_slot];  // run-time refusal edits: prefill() splits an edited chunk instead
+  if (pf_var) die("prefill: the paired path with a refusal edit");
   Prefill& p = *pf;
   const int M0 = paired_split_m0(M, p.cap), M1 = M - M0;
   const int a0 = a, a1 = a + M0;
@@ -2214,8 +2235,16 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
   prefill_alloc();
   Prefill& p = *pf;
-  if (M > p.cap && M <= 2 * p.cap && p.paired && ced && lbeg == 0 && lend == 0)
+  if (M > p.cap && M <= 2 * p.cap && p.paired && ced && lbeg == 0 && lend == 0) {
+    if (slot_edit[cur_slot]) {  // run-time refusal edits: the paired path has no hooks; two plain chunks instead
+      const int M0 = paired_split_m0(M, p.cap);
+      std::vector<int> s0, s1;
+      for (int sn : snap_pos) (sn <= a + M0 ? s0 : s1).push_back(sn);
+      prefill(a, M0, nullptr, handle, s0, ced);
+      return prefill(a + M0, M - M0, sp, handle, s1, ced);
+    }
     return prefill_paired(a, M, sp, handle, snap_pos);
+  }
   if (M < 1 || M > p.cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
   if ((int)hist.size() < a + M) die("model: prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
@@ -2230,6 +2259,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (!last_slice && sp) die("model: prefill intermediate slice [%d, %d) cannot sample", l0, l1);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
+  pf_edit_begin();  // run-time refusal edits: the chunk's variant, its slot's
   int set = -1;
   std::vector<std::pair<int, uint8_t*>> snaps;
   if (first_slice) {
@@ -2324,6 +2354,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!last_slice) {
+    pf_edit_end(l0, l1, false, p.n > 0);
     if (p.e_ag_prepped >= 0) die("model: prefill yielded at L=%d with pending engram allgather for L=%d", l1, p.e_ag_prepped);
     CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));
     CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_cs, 0));
@@ -2346,6 +2377,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       last39 = ced_replay(a + M, at_end);
     }
   }
+  pf_edit_end(l0, l1, ced && sp, p.n > 0);
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   const int Mh = ced ? kReplay : M;  // the rows of the pass the head reads
   uint64_t n = ~0ull;
@@ -2378,6 +2410,8 @@ void Model::Impl::prefill_pair(int s0, int M0, int h0, const Sampling* sp0, int 
                                const Sampling* sp1, int lbeg, int lend, uint64_t* out0, uint64_t* out1) {
   if (out0) *out0 = ~0ull;
   if (out1) *out1 = ~0ull;
+  pf_var = std::max(slot_edit[s0], slot_edit[s1]);  // run-time refusal edits: serve pairs stock sessions only
+  if (pf_var) die("prefill: a two-session pair with a refusal edit");
   if (!bound) die("model: prefill_pair before bind");
   dsk::l2pf_tune_poll();
   prefill_alloc();
@@ -2518,6 +2552,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
   const bool first_slice = (l0 == 20);
   const bool last_slice = (l1 == kLayers);
   drain();
+  pf_edit_begin();  // run-time refusal edits: the replay's variant, its slot's
   std::vector<std::pair<int, uint8_t*>> at_end;
   const int s = P - kReplay, M = kReplay;
   if (first_slice) {
@@ -2572,6 +2607,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
       ffn_p(L, M, -1, L + 1 < l1);
     }
   }
+  pf_edit_end(l0, l1, false, p.n > 0);
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   if (!last_slice) {
     CUDA_CHECK(cudaEventRecord(p.ev_cs, p.cs));

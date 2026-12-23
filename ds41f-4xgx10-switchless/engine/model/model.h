@@ -241,6 +241,17 @@ class Model {
   // A new binding has no source. A move may have zero live positions.
   void bind_kv(int s, int base, int positions, int preserve = -1);
 
+  // Run-time refusal edits (docs/refusal-edits.md, model/edits.h): paths[v] (v = 1 .. kVars - 1; empty: not loaded)
+  // are the variants' edit files, read and checked on every rank after bind, before the first step. A variant not
+  // loaded is never selected. edits_loaded(): bit v for each variant served (bit 0, stock, always);
+  // edits_digest(): of the files, the same on every rank; edit_sites(v): its edited (layer, site) pairs.
+  void load_edits(const std::string* paths);
+  uint32_t edits_loaded() const;
+  uint64_t edits_digest() const;
+  int edit_sites(int v) const;
+  // The variant of the session in each of the kMaxSlots slots: every step and prefill chunk computes a row with its
+  // slot's variant (StepIn::edit_var). Every rank must make the same calls (each command carries the table).
+  void set_slot_edits(const int32_t* v);
   // Queue one step of R rows at positions pos0 .. pos0 + R - 1 on every rank, without waiting for it;
   // returns its number. tokens[r] >= 0 is the token; -1 - j stands for row j of the previous step's
   // sample, which the device fills in (a decode step queued before the one before it has ended): call

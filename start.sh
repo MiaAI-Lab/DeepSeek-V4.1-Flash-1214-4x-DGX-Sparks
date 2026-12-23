@@ -55,6 +55,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   fi
   printf '  DERISKED          = %s (%s)\n' "$DERISKED" "$HF_REPO"
   printf '  MODEL_NAME        = %s\n' "$MODEL_NAME"
+  printf '  REFUSAL EDITS     = ablit=%s derisked=%s default=%s\n' "${EDIT_ABLIT_FILE:-off}" "${EDIT_DERISKED_FILE:-off}" "$DEFAULT_VARIANT"
   printf '  CHECKPOINT_DIR    = %s\n' "$CHECKPOINT_DIR"
   printf '  FABRIC_MODE       = %s\n' "$FABRIC_MODE"
   printf '  FLEET             = %s\n' "$FLEET"
@@ -83,6 +84,7 @@ ensure_built
 ensure_weights
 check_nodes
 ensure_cfmlp
+ensure_edits
 check_vision_host
 
 # Close lifecycle lock FD 9 before spawning the detached supervisor.

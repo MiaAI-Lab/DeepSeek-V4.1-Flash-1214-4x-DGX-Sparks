@@ -82,6 +82,9 @@ struct StepIn {
   float step_ms[kDrafts + 1];  // kGateRatio, kGateMarginal: the modelled ms of a step verifying n drafts
                                // (n + 1 rows), its draft pass included
   StepSamp samp[kMaxSess];     // each session's sampling
+  // Run-time refusal edits (docs/refusal-edits.md, kernels/edit.h): each session's variant (model/edits.h; 0 stock).
+  // Row r is computed with edit_var[sess[r]]; every builder of a StepIn writes it (Model::Impl::fill_edits).
+  int32_t edit_var[kMaxSess];
   // Batch spec steps (spec.cu, docs/batching.md B3: drafts across sessions). Entry k (0 .. nsess - 1) is one
   // session; its rows are consecutive (sess[r] = k), its bonus token then its drafts. Read only when
   // sbatch = 1; the one-session path never reads them.

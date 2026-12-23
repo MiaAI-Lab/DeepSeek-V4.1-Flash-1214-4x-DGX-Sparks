@@ -100,6 +100,7 @@ void apply_state(model::Model& m, const StateOp& o) {
 }
 
 void apply_ops(model::Model& m, const Cmd& c) {
+  m.set_slot_edits(c.slot_edit);  // run-time refusal edits: each slot's variant, before anything computes
   if (c.slot >= 0) m.use_slot(c.slot);
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {

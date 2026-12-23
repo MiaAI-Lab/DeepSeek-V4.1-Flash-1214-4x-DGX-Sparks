@@ -59,6 +59,12 @@ constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
 
+// run-time refusal edits (docs/refusal-edits.md): flags bits 8..11 hold the request's variant (0 stock, 1 ablit,
+// 2 derisked; 3..15 reserved), so every SUBMIT of before is a stock one. Sent nonzero only to an engine whose HELLO
+// has kFeatureVariants and the variant's bit; the engine refuses a variant it has not loaded.
+constexpr uint32_t kFlagVariantShift = 8, kFlagVariantMask = 0xF00u;
+inline int submit_variant(uint32_t flags) { return (int)((flags & kFlagVariantMask) >> kFlagVariantShift); }
+
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
   uint64_t session_id;       // state to continue or create; never 0
@@ -92,6 +98,10 @@ struct HelloEngine {
   uint32_t max_sessions;  // resident sessions rank 0 can hold (advisory)
   uint32_t name_len;      // bytes of model/engine name that follow
 };
+// HELLO_ENGINE: after name[name_len] an engine may send uint32_t features (absent: 0). kFeatureVariants: the engine
+// reads the variant field; bits kFeatureVariantShift + v: variant v is loaded (+ 0, stock, always set when sent).
+// An engine with no edit file loaded sends no features word (the frame of before).
+constexpr uint32_t kFeatureVariants = 2, kFeatureVariantShift = 16;
 
 enum TokensFlags : uint32_t {
   kTokLogprobs = 1,  // float logprob[n] follows the ids

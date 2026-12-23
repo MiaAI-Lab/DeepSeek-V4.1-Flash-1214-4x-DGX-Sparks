@@ -388,12 +388,14 @@ void prefill_tuning(const PrefillTuning& t);
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();
+struct EditHook;  // kernels/edit.h
 struct MoePCfg {
   int phases = 31;               // 1 bucketing, 2 shared expert, 4 routed up, 8 routed down, 16 combine
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
   bool hq_perm = false;          // store routed up hq in ldmatrix.x4-ready word order for Direct-MR W2
   bool dmr = false;              // bucket for Direct-MR even when standalone P24A is disabled
+  const EditHook* edit = nullptr;  // run-time refusal edits (kernels/edit.h): the shared expert's output, after phase 2
 };
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
@@ -402,7 +404,14 @@ bool moe_prefill_fuses(int M);
 // Returns true if DSGB10_PF_W2_P24A fused banded combine is active for M, setting ymoe/ysum inside ws (zero extra VRAM).
 bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum);
 void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
-                      const MoeWeights& w, void* ws, cudaStream_t st);
+                      const MoeWeights& w, void* ws, cudaStream_t st, const EditHook* edit = nullptr);
+// debug (run-time refusal edits, DSGB10_EDIT_CHECK): the shared expert's w2 input for M rows of xq computed by the
+// prefill GEMM into ws (moe_prefill_workspace_bytes(M, E)), then compared with h, where a decode MoE call left it
+// (kernels/edit.h edit_check_h; rows, out as there).
+struct SharedH;
+struct EditRows;
+void moe_shared_h_check(const uint8_t* xq, const uint8_t* xs, int M, int E, const MoeWeights& w, void* ws,
+                        const SharedH& h, const EditRows& rows, uint32_t* out, cudaStream_t st);
 // Select the up layout before bucketing. Both TP4 and TP8 UP96 producers can permute HQ.
 bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq, bool* hq_perm = nullptr);
 bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,

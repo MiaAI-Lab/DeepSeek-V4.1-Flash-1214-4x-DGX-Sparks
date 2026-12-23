@@ -1043,6 +1043,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   }
   l2pf(4, L, R);
+  edit_attn_step(L, R);  // run-time refusal edits (edit_step.cu): the rows of edited variants, on this rank's partial
   join(sa);
   const int attn_fuse_rs = ar_fuse_rs();
   const size_t attn_cap_rs = (size_t)(ch.cap & ~(32u * comm::kRanks - 1));
@@ -1116,10 +1117,12 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
   // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
   const bool wsh = wide && !(wx & 8) && wide_sh();
+  const dsk::EditHook* sh_edit = wide ? edit_shared_hook(L, true) : nullptr;  // run-time refusal edits
   auto shared_side = [&] {
     fork(sb);
     dsk::MoePCfg sh;
     sh.phases = 2;
+    sh.edit = sh_edit;
     dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, sb, sh);
   };
   if (lx & 4) {  // exact: the fused gate of a step of at most 8 rows, in two groups
@@ -1168,6 +1171,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     else
       dsk::router_topk(gl, gb, R, kExperts, ridx, rwts, kRouteScale, st, true, gb_bos, gb_pos);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    edit_shared_step(L, 0, R, dsk::moe_rows_shared_h(moe_pws, R));  // run-time refusal edits
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
@@ -1177,6 +1181,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, gb, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
                       rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, gb_bos, gb_pos ? gb_pos + r0 : nullptr);
+      edit_shared_step(L, r0, m, dsk::moe_shared_h(moe_ws, m));  // before the next group reuses the workspace
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1200,7 +1205,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     } else {
-      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
+      dsk::MoePCfg mc;
+      mc.edit = sh_edit;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     }
   } else {
     static const bool use_compact = !getenv("DSGB10_MOE_COMPACT") || atoi(getenv("DSGB10_MOE_COMPACT")) != 0;
@@ -1223,6 +1230,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_routed(yq, ys, R, gl, gb, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
                       &in_d->rows, 0, gb_bos, gb_pos);
     }
+    edit_shared_step(L, 0, R, dsk::moe_shared_h(moe_ws, R));  // run-time refusal edits (edit_step.cu)
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
@@ -1279,6 +1287,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     in.sess[r] = 0;
   }
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
+  fill_edits(in, nullptr, 1);
   in.rows = R;
   in.nsess = 1;
   in.step = (uint32_t)n;
@@ -1355,6 +1364,11 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     if (opt.kv_pool) in.kv_slot[r] = kv_unit[b.slot[q]];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
+  {
+    int ss[ops::kMaxSess];  // each session's slot: its first row's
+    for (int r = R - 1; r >= 0; --r) ss[b.sess[r]] = b.slot[r];
+    fill_edits(in, ss, b.nsess);
+  }
   in.rows = R;
   in.nsess = b.nsess;
   in.step = (uint32_t)n;
@@ -1391,6 +1405,7 @@ uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink*
     warm[R] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
   }
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  edit_check_launch(n);
   n_steps = n + 1;
   return n;
 }
@@ -1445,6 +1460,7 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   last_n = n;
   // Invalidate this retired slot's verified-ready sequence before reuse (want - 1 != want + kOutSlots mod 2^32).
   if (ver_seq_h) __atomic_store_n(&ver_seq_h[n % ops::kOutSlots].v, want - 1u, __ATOMIC_RELEASE);
+  edit_check_wait(n);  // DSGB10_EDIT_CHECK
   if (route_f) {
     RouteRec r;
     CUDA_CHECK(cudaMemcpy(&r, route_ring + n % kRouteRing, sizeof r, cudaMemcpyDeviceToHost));
@@ -1880,6 +1896,7 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
 void Model::Impl::forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
   const bool lead = rank == 0 && sink;
   const bool inj = flags & kFlagInject, sub_in = flags & kFlagInjectSub, dumps = (flags & kFlagDump) && lead;
+  edit_expect_step();  // DSGB10_EDIT_CHECK: the rows' variants, for the counts
   ops::embed(embed, tok_d, R, x, pm[0], st);
   // Each sublayer starts from yraw, its input collapsed by the pre mix but not yet normed: the
   // all-reduce kernel ending the previous sublayer makes it; here only where the stream changed since.

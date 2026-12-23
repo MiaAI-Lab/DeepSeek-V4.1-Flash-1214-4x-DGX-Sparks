@@ -47,6 +47,7 @@
 // their sessions as before the stop.
 #include "dspark/dspark.h"
 #include "model/batch_cost.h"
+#include "model/edits.h"
 #include "server/serve.h"
 #include "server/copy.h"
 #include "server/weave.h"
@@ -176,8 +177,8 @@ struct Frame {
 
 class Io {
  public:
-  Io(const std::string& path, std::vector<char> hello, int max_ctx)
-      : path_(path), hello_(std::move(hello)), max_ctx_(max_ctx) {
+  Io(const std::string& path, std::vector<char> hello, int max_ctx, uint32_t variants = 1)
+      : path_(path), hello_(std::move(hello)), max_ctx_(max_ctx), variants_(variants) {
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -282,6 +283,8 @@ class Io {
     if (n >= (size_t)max_ctx_)
       return "a prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(max_ctx_);
     if (!h.session_id) return "session id 0";
+    if (const int v = fe::submit_variant(h.flags); !(variants_ >> v & 1))  // docs/refusal-edits.md
+      return std::string("variant ") + model::variant_name(v) + " is not loaded";
     if (!h.max_new_tokens) return "max_new_tokens 0";
     if (rq.stop.size() > (size_t)kMaxStop) return "more than " + std::to_string(kMaxStop) + " stop ids";
     if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) return "bad sampling parameters";
@@ -415,6 +418,7 @@ class Io {
   std::string path_;
   std::vector<char> hello_;
   const int max_ctx_;
+  const uint32_t variants_;  // run-time refusal edits: bit v, variant v is loaded (model::Model::edits_loaded)
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
@@ -428,6 +432,7 @@ class Io {
 
 struct Session {
   int h = 0;                   // the store's handle, the same on every rank
+  int edit = 0;                // run-time refusal edits: the variant its state was computed with (model/edits.h)
   int slot = -1;               // the slot whose working state is this session's (-1: none, the store's only)
   std::vector<int32_t> hist;   // the tokens whose state the session holds: positions [0, size)
   std::vector<fe::ImageSpan> img_spans;  // vision: image spans in hist (start, rows, hash) for exact prefix matching
@@ -488,7 +493,7 @@ bool end_early() {
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
 // whole or not at all): a header, then each session: id, handle, restart ranges, LRU clock and time,
 // history, encoder-only snapshots.
-constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '2'};
+constexpr char kSrvMagic[8] = {'D', 'S', 'G', 'B', '1', '0', 'S', '3'};  // S3: a session's variant
 struct SrvHeader {
   char magic[8];
   uint64_t gen;  // the store's (state.cu): both indexes come from the same stop
@@ -709,6 +714,7 @@ class Server {
         s.h = r.get<int32_t>(), s.pe_snap = r.get<int32_t>();
         s.end_lo = r.get<int32_t>(), s.end_clo = r.get<int32_t>(), s.end_w = r.get<int32_t>(), s.end_dec_lo = r.get<int32_t>();
         s.pf = r.get<int32_t>();
+        s.edit = r.get<int32_t>();
         s.used = r.get<uint64_t>();
         s.t_used = r.get<double>();
         const int nh = r.get<int32_t>(), ne = r.get<int32_t>(), ns = r.get<int32_t>();
@@ -727,6 +733,7 @@ class Server {
           sp.hash = r.get<uint64_t>();
         }
         bool ok = r.ok && id && !kept.count(id) && s.h > 0 && wall - s.t_used <= o_.keep_age_s;
+        ok = ok && s.edit >= 0 && s.edit < model::kVars && (m_.edits_loaded() >> s.edit & 1);  // its variant is served
         for (const int32_t t : s.hist) ok = ok && t >= 0 && t < model::kVocab;
         const model::Model::StateInfo si = m_.state_info(s.h);
         ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh;
@@ -769,6 +776,7 @@ class Server {
     for (size_t s = 0; s < slot_.size(); ++s) {
       const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
       c.live[s] = it == sess_.end() ? 0 : it->second.h;
+      c.slot_edit[s] = it == sess_.end() ? 0 : it->second.edit;  // every rank computes each slot with its variant
     }
     bcast(ring_, c);
     apply_ops(m_, c);
@@ -836,7 +844,7 @@ class Server {
       ++n;
       put<uint64_t>(f, id), put<int32_t>(f, s.h), put<int32_t>(f, s.pe_snap);
       put<int32_t>(f, s.end_lo), put<int32_t>(f, s.end_clo), put<int32_t>(f, s.end_w), put<int32_t>(f, s.end_dec_lo);
-      put<int32_t>(f, s.pf);
+      put<int32_t>(f, s.pf), put<int32_t>(f, s.edit);
       put<uint64_t>(f, s.used), put<double>(f, s.t_used);
       put<int32_t>(f, (int32_t)s.hist.size()), put<int32_t>(f, (int32_t)s.enc_snaps.size()),
           put<int32_t>(f, (int32_t)s.img_spans.size());
@@ -990,7 +998,7 @@ class Server {
     Session* x = find(h.session_id);
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
-    if (!x) return;
+    if (!x || x->edit != fe::submit_variant(h.flags)) return;  // run-time refusal edits: another variant's state
     const model::Model::StateInfo si = m_.state_info(x->h);
     if (!si.on_disk) return;
     // Disk metadata gives an upper bound. Re-plan after a possibly partial restore.
@@ -1139,6 +1147,14 @@ class Server {
   }
 
   void start(Request&& rq) {
+    // run-time refusal edits: a session's state is its variant's from the first edited layer on, so a request of
+    // another variant never continues it (the front-end keys its table by variant; this is the engine's own guard)
+    if (const Session* x = find(rq.h.session_id); x && x->edit != fe::submit_variant(rq.h.flags)) {
+      std::printf("serve: req %llu: session %016llx holds variant %s, the request is %s: its state is dropped\n",
+                  (unsigned long long)rq.h.req_id, (unsigned long long)rq.h.session_id, model::variant_name(x->edit),
+                  model::variant_name(fe::submit_variant(rq.h.flags)));
+      release(rq.h.session_id);
+    }
     Flight f;
     f.rq = std::move(rq);
     const fe::SubmitHeader& h = f.rq.h;
@@ -1415,6 +1431,10 @@ class Server {
     Session* src = S;
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
+    if (src && src->edit != fe::submit_variant(h.flags)) src = nullptr;  // run-time refusal edits: never another's KV
+    if (S && S->edit != fe::submit_variant(h.flags)) die("serve: session %016llx of variant %s in a request of %s",
+                                                         (unsigned long long)h.session_id, model::variant_name(S->edit),
+                                                         model::variant_name(fe::submit_variant(h.flags)));
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
@@ -1473,6 +1493,7 @@ class Server {
     if (!S) {
       Session ns;
       ns.h = next_h_++;
+      ns.edit = fe::submit_variant(h.flags);
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
     }
     if (src) {
@@ -1603,6 +1624,7 @@ class Server {
     if (r.q != 0 || r.pos != 0 || r.n < 9 || r.n > 63 || r.n <= o_.small_rows) return false;
     if (r.n > active_chunk_rows(true)) return false;
     if (r.ced || r.resume || r.owns_images || r.replay_pending || !r.f.rq.spans.empty()) return false;
+    if (fe::submit_variant(r.f.rq.h.flags)) return false;  // run-time refusal edits: the pair path has no hooks
     if (o_.snap_every > 0 && r.n >= o_.snap_every) return false;
     return !Io::cancelled(r.f.rq);
   }
@@ -3073,7 +3095,13 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.max_ctx);
+  Frame hello(fe::kHelloEngine);
+  hello.add(&hi).add(o.name.data(), o.name.size());
+  // run-time refusal edits: the variants served, in the optional features word (none loaded: the frame of before)
+  const uint32_t variants = m.edits_loaded();
+  const uint32_t features = fe::kFeatureVariants | (variants << fe::kFeatureVariantShift);
+  if (variants != 1) hello.add(&features);
+  Io io(o.socket, hello.take(), o.max_ctx, variants);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log

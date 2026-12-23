@@ -29,6 +29,37 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// selectable refusal edits (docs/refusal-edits.md): the variant id in flags bits 8..11 (0 = stock, so
+/// every SUBMIT of before means stock). Sent nonzero only to an engine whose HELLO lists the variant.
+pub const VARIANT_SHIFT: u32 = 8;
+pub const VARIANT_MASK: u32 = 0xF00;
+pub const VARIANT_STOCK: u8 = 0;
+pub const VARIANT_ABLIT: u8 = 1;
+pub const VARIANT_DERISKED: u8 = 2;
+/// By id; 3..15 are reserved.
+pub const VARIANT_NAMES: [&str; 3] = ["stock", "ablit", "derisked"];
+
+/// HELLO_ENGINE's optional features word: the engine reads the SUBMIT variant field; bits 16..31 then
+/// say which variants it serves (bit 16 + v: variant v; bit 16, stock, always).
+pub const FEATURE_VARIANTS: u32 = 2;
+pub const FEATURE_VARIANT_SHIFT: u32 = 16;
+
+pub fn variant_of_flags(flags: u32) -> u8 {
+    ((flags & VARIANT_MASK) >> VARIANT_SHIFT) as u8
+}
+
+pub fn flags_with_variant(flags: u32, v: u8) -> u32 {
+    (flags & !VARIANT_MASK) | (((v as u32) << VARIANT_SHIFT) & VARIANT_MASK)
+}
+
+/// The variant's name ("variant 7" for a reserved id).
+pub fn variant_name(v: u8) -> String {
+    VARIANT_NAMES.get(v as usize).map_or_else(|| format!("variant {v}"), |n| n.to_string())
+}
+
+pub fn variant_by_name(name: &str) -> Option<u8> {
+    VARIANT_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|v| v as u8)
+}
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -107,6 +138,18 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// FEATURE_* bits, from the optional word after the name; 0 from an engine that sends none
+    pub features: u32,
+}
+
+impl HelloEngine {
+    /// Bit v: variant v is served. Stock only from an engine without FEATURE_VARIANTS.
+    pub fn variants_loaded(&self) -> u16 {
+        if self.features & FEATURE_VARIANTS == 0 {
+            return 1;
+        }
+        ((self.features >> FEATURE_VARIANT_SHIFT) as u16) | 1
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +265,10 @@ impl Frame {
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
+                // the features word is optional: an engine without features sends the frame of before
+                if h.features != 0 {
+                    w.u32(h.features);
+                }
                 w.finish()
             }
             Frame::Tokens(t) => {
@@ -329,7 +376,9 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                // the optional features word: there iff the payload holds four more bytes
+                let features = if r.p.len() - r.i >= 4 { r.u32()? } else { 0 };
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, features })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -549,5 +598,49 @@ mod tests {
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
+    }
+
+    /// HELLO_ENGINE's features word is optional: absent, the frame of before and stock only.
+    #[test]
+    fn hello_engine_features_word_and_variants() {
+        let old = HelloEngine { version: VERSION, max_context: 1024, vocab_size: 99, eos_id: 1, max_sessions: 4, name: "dsgb10".into(), features: 0 };
+        let b = Frame::HelloEngine(old.clone()).encode();
+        assert_eq!(b.len(), 8 + 24 + 6, "no features, no word");
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &b[8..], |_| 0).unwrap(), Frame::HelloEngine(old.clone()));
+        assert_eq!(old.variants_loaded(), 1);
+        let f = FEATURE_VARIANTS | (1 << FEATURE_VARIANT_SHIFT) | (1 << (FEATURE_VARIANT_SHIFT + VARIANT_DERISKED as u32));
+        let new = HelloEngine { features: f, ..old.clone() };
+        let nb = Frame::HelloEngine(new.clone()).encode();
+        assert_eq!(nb.len(), b.len() + 4);
+        assert_eq!(Frame::decode(T_HELLO_ENGINE, &nb[8..], |_| 0).unwrap(), Frame::HelloEngine(new.clone()));
+        assert_eq!(new.variants_loaded(), 0b101);
+        // variant bits without FEATURE_VARIANTS mean nothing
+        assert_eq!(HelloEngine { features: 1 << 17, ..old }.variants_loaded(), 1);
+    }
+
+    #[test]
+    fn submit_variant_rides_in_flags() {
+        assert_eq!(flags_with_variant(FLAG_KEEP | FLAG_SEED, VARIANT_ABLIT), FLAG_KEEP | FLAG_SEED | 0x100);
+        assert_eq!(variant_of_flags(flags_with_variant(0xFFFF_FFFF, VARIANT_DERISKED)), VARIANT_DERISKED);
+        assert_eq!(flags_with_variant(0xFFFF_FFFF, 0) & VARIANT_MASK, 0);
+        assert_eq!(variant_of_flags(FLAG_IMAGES | FLAG_PREDICTION), VARIANT_STOCK);
+        let s = Submit {
+            req_id: 1, session_id: 2, base_session_id: 0, seed: 0, temperature: 1.0, top_p: 1.0, top_k: 0,
+            max_new_tokens: 4, flags: flags_with_variant(FLAG_KEEP, VARIANT_DERISKED), n_top_logprobs: 0, prefix_hint: 0,
+            stop_ids: vec![1], prompt: vec![0, 3], images: None, prediction: Vec::new(),
+        };
+        let b = Frame::Submit(s.clone()).encode();
+        assert_eq!(b.len(), 8 + 72 + 4 + 8, "the frame of before");
+        assert_eq!(u32::from_le_bytes(b[8 + 48..8 + 52].try_into().unwrap()), FLAG_KEEP | 0x200);
+        match Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap() {
+            Frame::Submit(d) => {
+                assert_eq!(variant_of_flags(d.flags), VARIANT_DERISKED);
+                assert_eq!(d, s);
+            }
+            f => panic!("{f:?}"),
+        }
+        assert_eq!(variant_by_name("ABLIT"), Some(1));
+        assert_eq!(variant_name(2), "derisked");
+        assert_eq!(variant_name(9), "variant 9");
     }
 }

@@ -39,6 +39,7 @@ load_config() {
     MEMORY_GUARD MEMORY_GUARD_WARN_MIB MEMORY_GUARD_PROTECT_MIB MEMORY_GUARD_DRAIN_MIB MEMORY_GUARD_CRITICAL_MIB
     MEMORY_GUARD_HYSTERESIS_MIB MEMORY_GUARD_RECOVER_S
     OEA NON_BOS_GUARD END_EARLY LOW_POWER_WAITS COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
+    EDIT_ABLIT_FILE EDIT_DERISKED_FILE DEFAULT_VARIANT
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
   local -A exported=()
@@ -342,6 +343,66 @@ ensure_cfmlp() {
       fi
     fi
   done < <(all_ranks_ssh)
+}
+
+# Run-time refusal edits (docs/refusal-edits.md): edit_args (build_service_env) checks the settings and gives the engine
+# --edit-<variant> ~/dsgb10/edits/<file> and dsfront --default-variant; ensure_edits copies the files there from rank 0
+# to every rank (by SHA-256, as ensure_cfmlp).
+edit_src() {  # a configured path, relative to ds41f-4xgx10-switchless/ unless absolute
+  local f="${1/#\~/$HOME}"
+  [[ "$f" == /* ]] && printf '%s' "$f" || printf '%s' "$ENGINE_DIR/$f"
+}
+check_edits_config() {
+  case "$DEFAULT_VARIANT" in
+    stock) ;;
+    ablit) [[ -n "$EDIT_ABLIT_FILE" ]] || fail E_CONFIG "DEFAULT_VARIANT=ablit needs EDIT_ABLIT_FILE." ;;
+    derisked) [[ -n "$EDIT_DERISKED_FILE" ]] || fail E_CONFIG "DEFAULT_VARIANT=derisked needs EDIT_DERISKED_FILE." ;;
+    *) fail E_CONFIG "DEFAULT_VARIANT must be stock, ablit or derisked (got: $DEFAULT_VARIANT)" ;;
+  esac
+  if [[ -n "$EDIT_ABLIT_FILE$EDIT_DERISKED_FILE" && "$DERISKED" != 0 ]]; then
+    fail E_CONFIG "EDIT_ABLIT_FILE / EDIT_DERISKED_FILE edit the stock checkpoint: they need DERISKED=0."
+  fi
+  local f
+  for f in "$EDIT_ABLIT_FILE" "$EDIT_DERISKED_FILE"; do
+    [[ -z "$f" || -f "$(edit_src "$f")" ]] || fail E_CONFIG "Missing refusal-edit file: $(edit_src "$f")"
+  done
+}
+edit_args() {
+  check_edits_config
+  EDITS_ENGINE_ARGS="" EDITS_FRONT_ARGS="--default-variant $DEFAULT_VARIANT"
+  local flag f
+  for flag in ablit derisked; do
+    f=$([[ $flag == ablit ]] && echo "$EDIT_ABLIT_FILE" || echo "$EDIT_DERISKED_FILE")
+    [[ -z "$f" ]] || EDITS_ENGINE_ARGS+=" --edit-$flag ~/dsgb10/edits/$(basename "$(edit_src "$f")")"
+  done
+}
+ensure_edits() {
+  check_edits_config
+  local flag f
+  for flag in ablit derisked; do
+    f=$([[ $flag == ablit ]] && echo "$EDIT_ABLIT_FILE" || echo "$EDIT_DERISKED_FILE")
+    [[ -n "$f" ]] || continue
+    local src dst want_sha r host
+    src=$(edit_src "$f")
+    dst="dsgb10/edits/$(basename "$src")"
+    want_sha=$(sha256sum "$src" | awk '{print $1}')
+    while read -r r host; do
+      if [[ "$r" == 0 ]]; then
+        mkdir -p "$HOME/dsgb10/edits"
+        [[ "$(sha256sum "$HOME/$dst" 2>/dev/null | awk '{print $1}')" == "$want_sha" ]] ||
+          { cp -f "$src" "$HOME/$dst.tmp" && mv -f "$HOME/$dst.tmp" "$HOME/$dst"; }
+      else
+        local got_sha
+        got_sha=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "sha256sum ~/$dst 2>/dev/null | awk '{print \$1}'" || true)
+        if [[ "$got_sha" != "$want_sha" ]]; then
+          ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "mkdir -p ~/dsgb10/edits"
+          scp -q -o BatchMode=yes "$src" "$host:$dst.tmp"
+          ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "mv -f ~/$dst.tmp ~/$dst"
+        fi
+      fi
+    done < <(all_ranks_ssh)
+    log "Refusal edit '$flag': $src (sha256 ${want_sha:0:16}) on every rank as ~/$dst"
+  done
 }
 
 # Returns 0 if rank r has a valid revision-bound manifest and matching file sizes.
@@ -740,9 +801,12 @@ build_service_env() {
   else
     eargs+=" --setenv SPARK_ATTIC=1 --setenv SPARK_ATTIC_SOCK=$SPARK_ATTIC_SOCK --setenv SPARK_ATTIC_KEY_FILE=$SPARK_ATTIC_KEY_FILE"
   fi
+  edit_args  # run-time refusal edits
+  [[ -z "$EDITS_ENGINE_ARGS" ]] || eargs+="$EDITS_ENGINE_ARGS"
   [[ -z "$ENGINE_EXTRA_ARGS" ]] || eargs+=" $ENGINE_EXTRA_ARGS"
 
   local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"
+  fargs+=" $EDITS_FRONT_ARGS"
   fargs+=" --max-tokens $MAX_TOKENS --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
   if [[ "$VISION" == 1 ]]; then
     fargs+=" --vision-addr $(vision_addr) --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"

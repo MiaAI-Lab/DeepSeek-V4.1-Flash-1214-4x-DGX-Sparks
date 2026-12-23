@@ -384,7 +384,7 @@ pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
             _ => return Err(format!("invalid tool_choice {tc}; allowed types: auto, any, tool, none")),
         }
     }
-    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream"] {
+    for k in ["model", "max_tokens", "temperature", "top_p", "top_k", "stream"] {
         if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
             out.insert(k.into(), v.clone());
         }
@@ -700,6 +700,8 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
         Ok(a) => a,
         Err(e) => return fail(e),
     };
+    // a name that selects a refusal-edit variant comes back as that variant's name; any other as sent
+    let model = if crate::server::variant_suffix(&model).is_some() { a.p.model.clone() } else { model };
     let mut out = Out::new(&id, model);
     if a.p.stream {
         let wire = AnthropicWire(out, app.clone(), peer);
