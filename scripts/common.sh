@@ -294,10 +294,12 @@ primary_lan_addr() {
 
 ensure_built() {
   local eng_bin="$ENGINE_DIR/$ENGINE_BUILD_DIR/server/dsgb10_rank"
+  # prepare-weights.sh copies dsw_load to every Spark. A tree built before it was a target below has the engine only.
+  local load_bin="$ENGINE_DIR/$ENGINE_BUILD_DIR/weights/dsw_load"
   local cache="$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt"
   local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
   local need_eng=0 need_front=0
-  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" ]]; then
+  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" || ! -x "$load_bin" ]]; then
     need_eng=1
   elif [[ "$TP_RANKS" == 8 || -f "$cache" ]] && ! grep -qs "^DSGB10_RANKS:STRING=$TP_RANKS$" "$cache"; then
     need_eng=1
@@ -311,7 +313,7 @@ ensure_built() {
   fi
   if [[ "$need_eng" == 1 ]]; then
     log "Building C++/CUDA engine (sm_121a)..."
-    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify)
+    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify dsw_load)
   fi
   if [[ "$need_front" == 1 ]]; then
     log "Building Rust frontend (dsfront)..."
