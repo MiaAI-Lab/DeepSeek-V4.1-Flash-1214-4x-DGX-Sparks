@@ -46,7 +46,7 @@ fi
 : "${DERISKED:=0}"                  # 0 = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
 if [[ "$DERISKED" == 1 ]]; then
   : "${HF_REPO:=Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
-  : "${HF_REVISION:=aa4197369d1c97db667bf5ae2f0cdd40b8489311}"
+  : "${HF_REVISION:=492de51351f7e1c579df7a09a947a4c27e98e1e3}"
   : "${MODEL_NAME:=DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
   : "${CHECKPOINT_DIR:=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-FP8}"
   : "${WEIGHTS_SUBDIR:=ds41f-1214-derisked}" # stored at ~/dsgb10/{weights,engram}/$WEIGHTS_SUBDIR on every rank
