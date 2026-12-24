@@ -398,11 +398,11 @@ detect_vision_python() {
   local py fallback=""
   for py in "$HOME"/venvs/*/bin/python /usr/bin/python3 "$HOME"/exlr8-venv/bin/python "$HOME"/ablit-venv/bin/python; do
     [[ -x "$py" ]] || continue
-    if "$py" -c "import av, torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+    if "$py" -c "import av, numpy, torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
       printf '%s\n' "$py"
       return
     fi
-    if [[ -z "$fallback" ]] && "$py" -c "import torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
+    if [[ -z "$fallback" ]] && "$py" -c "import numpy, torch, PIL, safetensors; assert torch.cuda.is_available()" >/dev/null 2>&1; then
       fallback="$py"
     fi
   done
@@ -411,7 +411,7 @@ detect_vision_python() {
     printf '%s\n' "$fallback"
     return
   fi
-  fail E_DEPS "VISION=1 requires a Python with CUDA PyTorch, Pillow, safetensors, and PyAV (set VISION_PYTHON=/path/to/python or VISION=0)."
+  fail E_DEPS "VISION=1 requires a Python with CUDA PyTorch, NumPy, Pillow, safetensors, and PyAV (set VISION_PYTHON=/path/to/python or VISION=0)."
 }
 
 # The address dsfront reaches the vision side-encoder at: loopback on rank 0, or VISION_BIND on VISION_HOST.
@@ -495,8 +495,8 @@ check_vision_host() {
     || fail E_CONFIG "VISION_REMOTE_PYTHON must not contain single quotes."
   vision_ssh "ip -4 -o addr show | grep -qF 'inet $VISION_BIND/'" \
     || fail E_CONFIG "VISION_BIND=$VISION_BIND is not an address of $VISION_HOST."
-  vision_ssh "'$VISION_REMOTE_PYTHON' -c 'import torch, PIL, safetensors, av; assert torch.cuda.is_available()'" \
-    || fail E_DEPS "VISION_REMOTE_PYTHON=$VISION_REMOTE_PYTHON on $VISION_HOST lacks CUDA PyTorch, Pillow, safetensors or PyAV."
+  vision_ssh "'$VISION_REMOTE_PYTHON' -c 'import numpy, torch, PIL, safetensors, av; assert torch.cuda.is_available()'" \
+    || fail E_DEPS "VISION_REMOTE_PYTHON=$VISION_REMOTE_PYTHON on $VISION_HOST lacks CUDA PyTorch, NumPy, Pillow, safetensors or PyAV."
   VISION_HOST_CHECKED=1
 }
 

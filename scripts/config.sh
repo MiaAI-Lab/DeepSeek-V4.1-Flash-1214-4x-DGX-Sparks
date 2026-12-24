@@ -101,11 +101,11 @@ fi
 : "${VISION_IDLE_UNLOAD_S:=0}"      # 0 = keep vision weights resident; >0 = unload after idle seconds
 : "${VISION_MALLOC_TUNING:=1}"      # 1 = bound glibc malloc arenas (MALLOC_ARENA_MAX=2) for vision sidecar
 : "${VISION_WARMUP:=}"              # empty = default warm-up; 0 = skip warm-up; 1 = explicit warm-up (warns if VISION_IDLE_UNLOAD_S>0)
-: "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
+: "${VISION_PYTHON:=auto}"          # auto = find python with torch+numpy+PIL+safetensors, or explicit path
 : "${VISION_HOST:=}"                # empty = run the encoder on rank 0; or an SSH target (e.g. the value of WORKER3) to run it there
 : "${VISION_BIND:=}"                # with VISION_HOST: a private IPv4 address of that host to listen on (use its fabric address)
 : "${VISION_REMOTE_DIR:=dsgb10/vision}" # with VISION_HOST: staging dir on that host, relative to its home
-: "${VISION_REMOTE_PYTHON:=}"       # with VISION_HOST: python on that host with torch+PIL+safetensors+av (empty = VISION_PYTHON when it is a path)
+: "${VISION_REMOTE_PYTHON:=}"       # with VISION_HOST: python on that host with torch+numpy+PIL+safetensors+av (empty = VISION_PYTHON when it is a path)
 
 # --- Memory guard (dsfront on rank 0; empty = built-in default) -------------------------------------------------------
 : "${MEMORY_GUARD:=1}"              # 0 = admit everything regardless of MemAvailable

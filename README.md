@@ -197,7 +197,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |
 | `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
 | `VISION_CACHE_MB` | `1024` | Host-RAM cache of encoded image rows by image sha256, so a repeated image skips the ViT (`0` to disable) |
-| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
+| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, NumPy, Pillow, safetensors, and PyAV (`av`) |
 | `VISION_HOST`, `VISION_BIND` | empty | Run the vision encoder on another box: an SSH target (e.g. a worker) and a private IPv4 address of that box to listen on (its fabric address). Frees the encoder's memory on rank 0 ([docs/vision.md](ds41f-4xgx10-switchless/docs/vision.md#encoder-on-another-box)) |
 | `VISION_REMOTE_PYTHON`, `VISION_REMOTE_DIR` | `VISION_PYTHON`, `dsgb10/vision` | With `VISION_HOST`: the Python on that box, and its staging directory (relative to home) |
 | `MEMORY_GUARD` | `1` | `0` turns off `dsfront`'s `MemAvailable` admission guard on rank 0 |
