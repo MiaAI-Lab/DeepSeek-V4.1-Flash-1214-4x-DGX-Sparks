@@ -427,6 +427,54 @@ vision_ssh() {
   ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$VISION_HOST" "$@"
 }
 
+# Send a lightweight {"ping":true} RPC frame to the vision side-encoder.
+# Unlike a bare TCP connect (which succeeds as soon as the socket binds, before warm-up completes),
+# ping is only answered after warm() has created the CUDA context, loaded weights, and entered serve_forever().
+_vision_ping() {
+  local host="$1" port="$2" timeout="${3:-2}"
+  python3 - "$host" "$port" "$timeout" <<'PY' 2>/dev/null
+import json, socket, struct, sys
+
+host, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+s = socket.create_connection((host, port), timeout=timeout)
+try:
+    s.settimeout(timeout)
+    payload = b'{"ping":true}'
+    s.sendall(struct.pack("<I", len(payload)) + payload)
+
+    def recv_exact(n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = s.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf += chunk
+        return bytes(buf)
+
+    (hdr_len,) = struct.unpack("<I", recv_exact(4))
+    hdr = json.loads(recv_exact(hdr_len))
+    (data_len,) = struct.unpack("<Q", recv_exact(8))
+    if data_len:
+        recv_exact(data_len)
+    sys.exit(0 if hdr.get("ok") is True else 1)
+finally:
+    s.close()
+PY
+}
+
+# Returns 0 when VISION=0 or the configured vision encoder PID is alive and answers ping.
+vision_is_running() {
+  [[ "$VISION" == 1 ]] || return 0
+  if [[ -n "$VISION_HOST" ]]; then
+    vision_ssh "p=\$(cat '$VISION_REMOTE_DIR/run/vision.pid' 2>/dev/null) && [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null" 2>/dev/null \
+      && _vision_ping "$VISION_BIND" "$VISION_PORT" 2
+  else
+    local pidf="$SERVICE_ROOT/run/vision.pid" pid=""
+    [[ -f "$pidf" ]] && pid=$(cat "$pidf" 2>/dev/null || true)
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && _vision_ping 127.0.0.1 "$VISION_PORT" 2
+  fi
+}
+
 # VISION_HOST runs the encoder on another box. Its wire protocol has no authentication, so it listens only
 # on VISION_BIND, which must be a private IPv4 address of that host (its fabric address), never 0.0.0.0.
 check_vision_host() {
@@ -494,20 +542,23 @@ start_remote_vision_encoder() {
     --host '$VISION_BIND' --port '$VISION_PORT' --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
     --cache-mb '$VISION_CACHE_MB' $v_extra > '$d/logs/vision.log' 2>&1 < /dev/null & echo \$! > '$d/run/vision.pid'" \
     || fail E_VISION "Could not start the vision encoder on $VISION_HOST."
-  local i
-  for ((i = 0; i < 90; i++)); do
+  local deadline=$((SECONDS + 90))
+  while (( SECONDS < deadline )); do
     vision_ssh "kill -0 \$(cat '$d/run/vision.pid') 2>/dev/null" || {
       vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
       fail E_VISION "Vision encoder on $VISION_HOST exited early (see $VISION_HOST:$d/logs/vision.log)."
     }
-    if python3 -c "import socket; s=socket.create_connection(('$VISION_BIND', int('$VISION_PORT')), 1); s.close()" 2>/dev/null; then
+    if _vision_ping "$VISION_BIND" "$VISION_PORT" 2; then
+      local warm_err
+      warm_err=$(vision_ssh "grep -m1 'warm-up failed' '$d/logs/vision.log' 2>/dev/null" || true)
+      [[ -z "$warm_err" ]] || warn W_VISION "Vision encoder on $VISION_HOST warm-up failed: $warm_err"
       log "Vision/video encoder ready on $VISION_HOST ($(vision_addr))."
       return 0
     fi
     sleep 1
   done
   vision_ssh "tail -n 20 '$d/logs/vision.log'" >&2 || true
-  fail E_VISION "Vision encoder on $VISION_HOST did not answer at $(vision_addr) within 90 s from rank 0."
+  fail E_VISION "Vision encoder on $VISION_HOST did not answer ping at $(vision_addr) within 90 s from rank 0."
 }
 
 start_vision_encoder() {
@@ -545,17 +596,20 @@ start_vision_encoder() {
     > "$vlog" 2>&1 < /dev/null 9>&- &
   local vpid=$!
   echo "$vpid" > "$vdir/vision.pid"
-  local i
-  for ((i = 0; i < 60; i++)); do
+  local deadline=$((SECONDS + 60))
+  while (( SECONDS < deadline )); do
     kill -0 "$vpid" 2>/dev/null || { tail -n 20 "$vlog" >&2; fail E_VISION "Vision encoder exited early (see $vlog)."; }
-    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$VISION_PORT')), 1); s.close()" 2>/dev/null; then
+    if _vision_ping 127.0.0.1 "$VISION_PORT" 2; then
+      local warm_err
+      warm_err=$(grep -m1 'warm-up failed' "$vlog" 2>/dev/null || true)
+      [[ -z "$warm_err" ]] || warn W_VISION "Vision encoder warm-up failed: $warm_err"
       log "Vision/video encoder ready (pid $vpid, 127.0.0.1:${VISION_PORT})."
       return 0
     fi
     sleep 1
   done
   tail -n 20 "$vlog" >&2
-  fail E_VISION "Vision encoder did not listen on 127.0.0.1:${VISION_PORT} within 60 s (see $vlog)."
+  fail E_VISION "Vision encoder did not answer ping on 127.0.0.1:${VISION_PORT} within 60 s (see $vlog)."
 }
 
 stop_vision_encoder() {

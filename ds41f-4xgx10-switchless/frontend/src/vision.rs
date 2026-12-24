@@ -166,6 +166,14 @@ fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<
         if h.get("code").and_then(Value::as_str) == Some("too_many_rows") && e.starts_with("at most ") {
             return Err(e.to_string());
         }
+        // GPU / CUDA / internal encoder failures are 503 (encoder's fault), not 400 ("cannot read the image")
+        if h.get("code").and_then(Value::as_str) == Some("encoder_error")
+            || e.contains("CUDA error:")
+            || e.contains("CUDA out of memory")
+            || e.contains("cudaErrorMemoryAllocation")
+        {
+            return Err(format!("image encoder: {e}"));
+        }
         return Err(format!("cannot read the image: {e}"));
     }
     let imgs = h.get("images").and_then(Value::as_array).ok_or("image encoder: no images in its reply")?;
@@ -491,6 +499,17 @@ pub(crate) mod tests {
         let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert_eq!(e, "cannot read the image: cannot identify image file");
         assert!(is_request_error(&e));
+        // CUDA / GPU OOM in the encoder is the encoder's fault (503), not the request's (400)
+        let oom = json!({"ok": false, "code": "encoder_error", "error": "CUDA error: out of memory"});
+        let (addr, _enc) = fake_encoder(oom, false).await;
+        let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        assert_eq!(e, "image encoder: CUDA error: out of memory");
+        assert!(!is_request_error(&e), "{e}");
+        // even without "code" (older remote encoder), CUDA OOM is still classified as 503
+        let oom_legacy = json!({"ok": false, "error": "CUDA error: out of memory\nSearch for `cudaErrorMemoryAllocation'"});
+        let (addr, _enc) = fake_encoder(oom_legacy, false).await;
+        let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        assert!(e.starts_with("image encoder: CUDA error: out of memory") && !is_request_error(&e), "{e}");
         // more than 100 images never reaches the encoder
         let e = encode("127.0.0.1:1", &records(101), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert_eq!(e, "at most 100 images per request");

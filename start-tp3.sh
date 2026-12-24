@@ -269,8 +269,26 @@ ensure_k3_built
 check_k3_nodes
 check_vision_host
 
-"$K3_SERVICE_SH" "$ACTION"
-start_vision_encoder
+# Start and warm the vision side-encoder BEFORE dsgb10_rank claims unified memory, so NVRM's
+# contiguous CUDA context allocation succeeds on unfragmented RAM.
+if [[ "$ACTION" == restart ]]; then
+  stop_vision_encoder || true
+  "$K3_SERVICE_SH" stop
+  start_vision_encoder
+  if ! "$K3_SERVICE_SH" start; then
+    stop_vision_encoder || true
+    exit 1
+  fi
+elif ! service_dir_active "$SERVICE_ROOT"; then
+  start_vision_encoder
+  if ! "$K3_SERVICE_SH" start; then
+    stop_vision_encoder || true
+    exit 1
+  fi
+else
+  "$K3_SERVICE_SH" start
+  vision_is_running || start_vision_encoder
+fi
 "$K3_SERVICE_SH" status
 
 if [[ "$SKIP_SMOKE" != 1 ]]; then

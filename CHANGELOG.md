@@ -2,6 +2,16 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.9.1 (2026-12-24)
+
+- **Fix vision side-encoder CUDA OOM on unified-memory GB10 (`start.sh`, `start-tp3.sh`, `scripts/common.sh`):**
+  - Start and warm `vision_encoder.py` **before** `dsgb10_rank` claims ~107 GiB/rank of unified memory (and on `restart`, stop the engine first before launching vision). Previously, launching vision after the engine left `zone Normal` fragmented with zero order-9+ (≥2 MiB) contiguous pages under `vm.compaction_proactiveness=0`, causing NVRM `kgrctxAllocMainCtxBuffer` to fail with `NV_ERR_NO_MEMORY` (`CUDA error: out of memory`) during CUDA context creation even with 5–6 GiB `MemAvailable`.
+  - Upgraded vision startup readiness checks (`start_vision_encoder` / `start_remote_vision_encoder`) from a bare TCP connect (which returned before `warm()` ran) to the `{"ping": true}` RPC (`_vision_ping`), guaranteeing CUDA context creation and weight loading finish before `dsgb10_rank` starts, and warning if `warm-up failed` is logged.
+  - Added `vision_is_running()` so idempotent `./start.sh` / `./start-tp3.sh` calls on an already-serving cluster leave a healthy vision sidecar running instead of restarting it against fragmented memory.
+- **Classify CUDA / GPU vision encoder failures as HTTP 503 instead of HTTP 400 (`vision_encoder.py`, `frontend/src/vision.rs`):**
+  - Tag CUDA/GPU runtime exceptions (`torch.AcceleratorError`, `torch.cuda.OutOfMemoryError`, `CUDA error` / `cudaErrorMemoryAllocation`) with `"code": "encoder_error"` in `vision_encoder.py`, and map both `"code": "encoder_error"` and legacy CUDA OOM messages in `dsfront` (`vision.rs`) to `"image encoder: ..."` (`HTTP 503 server_error`) instead of `"cannot read the image: ..."` (`HTTP 400`).
+  - Verified with `test_vision_hardening.py` (6/6), `test_start_sequence.py` (13/13, 192 universe points), and `cargo test` (89/89).
+
 ## v1.9 (2026-12-23)
 
 - **Strictly lossless (0-ULP) TP=3 K3 prefill & decode acceleration (`ds41f-3xgx10-switchless/`, `start-tp3.sh`):**
