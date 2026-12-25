@@ -44,6 +44,15 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // vision (sparse prefix skip): with kFlagImages, the image part inserts a 128-bit presence mask
+  // (uint64_t present_lo, uint64_t present_hi) after ImageSpan[n_images] and carries BF16 rows only
+  // for spans whose bit is 1. Spans with bit 0 are expected to fall inside the engine's reused KV prefix.
+  kFlagImagesSparse = 32,
+};
+
+// Capability bits carried in FrameHeader::reserved on kHelloEngine (0 on older engines, ignored by older front-ends).
+enum EngineCaps : uint16_t {
+  kCapSparseImages = 1,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -110,11 +119,12 @@ struct TopLogprob {
 };
 
 enum DoneReason : uint32_t {
-  kStop = 0,       // sampled a stop id (sent as the last token)
-  kLength = 1,     // max_new_tokens reached
-  kCancelled = 2,  // CANCEL
-  kContext = 3,    // context window full
-  kError = 4,      // rejected or failed; error text follows
+  kStop = 0,        // sampled a stop id (sent as the last token)
+  kLength = 1,      // max_new_tokens reached
+  kCancelled = 2,   // CANCEL
+  kContext = 3,     // context window full
+  kError = 4,       // rejected or failed; error text follows
+  kNeedImages = 5,  // sparse image SUBMIT needed omitted rows (cached_tokens holds engine restart point q)
 };
 
 struct DoneHeader {
