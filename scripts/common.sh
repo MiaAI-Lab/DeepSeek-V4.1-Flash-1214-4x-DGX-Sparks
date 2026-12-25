@@ -669,9 +669,7 @@ build_service_env() {
   addrs=$(detect_listen_addrs)
 
   local margin_gib="${SESSION_MARGIN_GIB:-}"
-  if [[ -z "$margin_gib" ]]; then
-    margin_gib=$([[ "$VISION" == 1 ]] && echo 4 || echo 2)
-  fi
+  [[ -n "$margin_gib" ]] || margin_gib=4  # 2 leaves every box at 2 GiB once the store and the Engram cache fill
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS --session-margin-gib $margin_gib"
   [[ "$ENGRAM_RAM" != 1 ]] || eargs+=" --engram-ram"
   [[ -z ${DSGB10_ENGRAM_RAM:-} ]] || eargs+=" --setenv DSGB10_ENGRAM_RAM=$DSGB10_ENGRAM_RAM"

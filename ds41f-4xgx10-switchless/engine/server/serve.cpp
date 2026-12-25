@@ -617,8 +617,9 @@ void add(DecodeEnd& a, const DecodeEnd& b) {
 
 class Server {
  public:
-  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget)
-      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), slot_(m.slots(), 0) {}
+  Server(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o, Io& io, size_t budget,
+         size_t pool_budget)
+      : m_(m), ring_(ring), wd_(wd), o_(o), io_(io), budget_(budget), pool_budget_(pool_budget), slot_(m.slots(), 0) {}
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then the work in flight: with prompt reads in progress a
@@ -769,6 +770,7 @@ class Server {
     for (size_t s = 0; s < slot_.size(); ++s) {
       const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
       c.live[s] = it == sess_.end() ? 0 : it->second.h;
+      if (!slot_[s] && (int)s != c.slot && (int)s != c.slot2) c.empty |= 1u << s;
     }
     bcast(ring_, c);
     apply_ops(m_, c);
@@ -927,8 +929,8 @@ class Server {
     const bool disk = m_.state_disk_capacity() > 0;
     std::vector<StateOp> v;
     std::vector<uint64_t> out;
-    size_t bytes = m_.state_bytes();
-    while (bytes > budget_) {
+    size_t bytes = m_.state_bytes(), live = m_.kv_bytes();
+    while (bytes > budget_ || bytes + live > pool_budget_) {
       auto victim = sess_.end();
       for (auto it = sess_.begin(); it != sess_.end(); ++it)
         if (it->first != keep && !flying_.count(it->first) && std::find(out.begin(), out.end(), it->first) == out.end() &&
@@ -940,6 +942,7 @@ class Server {
       std::printf("serve: %s session %016llx (%.1f MiB, %zu positions)\n", disk ? "spill" : "evict",
                   (unsigned long long)victim->first, b / 1048576.0, victim->second.hist.size());
       bytes -= std::min(bytes, b);
+      if (victim->second.slot >= 0) live -= std::min(live, m_.kv_bytes(victim->second.slot));
       if (disk) {
         if (victim->second.slot >= 0) persist_slot(victim->second.slot, true);  // what it holds live goes with it
         v.push_back({kStSpill, victim->second.h, 0, 0});
@@ -1475,6 +1478,7 @@ class Server {
       ns.h = next_h_++;
       S = &sess_.emplace(h.session_id, std::move(ns)).first->second;
     }
+    if (!m_.kv_pool()) v.push_back({kStKvTrim, s, n, 0});  // what the slot's last session had past this prompt
     if (src) {
       if (!src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
       if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
@@ -2957,13 +2961,14 @@ class Server {
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
     }
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
-                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
+                "in %.1f ms (%.1f tok/s), %s; store %.1f MiB, live KV %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
-                m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
+                m_.state_bytes() / 1048576.0, m_.kv_bytes() / 1048576.0, S ? (int)S->hist.size() : 0,
+                si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
@@ -2990,6 +2995,7 @@ class Server {
   const ServeOptions& o_;
   Io& io_;
   const size_t budget_;  // the store's bytes kept between requests (the rest: room for the next one)
+  const size_t pool_budget_;  // and with the live KV's: of the pool that backs both
   std::map<uint64_t, Session> sess_;
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
@@ -3071,6 +3077,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   // one holds ~0.25 GiB); a request that needs more evicts in the store (model.h state_reserve)
   const size_t cap = std::min(o.budget, m.state_capacity()), room = std::max<size_t>(256ull << 20, cap / 16);
   const size_t budget = cap > room ? cap - room : 0;
+  const size_t pool = m.state_pool(), pool_budget = pool > room ? pool - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
   Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.max_ctx);
@@ -3082,7 +3089,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
                 "%d ms of decode steps after each\n",
                 o.prefill_rows, o.weave_rows > 0 ? std::min(o.weave_rows, o.prefill_rows) : o.prefill_rows,
                 o.weave_ms);
-  Server s(m, ring, wd, o, io, budget);
+  Server s(m, ring, wd, o, io, budget, pool_budget);
   s.load_kept();
   s.loop();
   if (g_prof) CUDA_CHECK(cudaProfilerStop());
