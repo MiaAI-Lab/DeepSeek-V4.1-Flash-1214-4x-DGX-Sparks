@@ -2994,6 +2994,8 @@ pub(crate) mod tests {
         let enc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let enc_addr = enc_listener.local_addr().unwrap().to_string();
         let (ec, ei) = (enc_calls.clone(), enc_imgs.clone());
+        let reject_encode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject = reject_encode.clone();
         let enc_task = tokio::spawn(async move {
             while let Ok((mut s, _)) = enc_listener.accept().await {
                 let mut n4 = [0u8; 4];
@@ -3006,6 +3008,9 @@ pub(crate) mod tests {
                 let recs = req["images"].as_array().unwrap();
                 ec.fetch_add(1, Ordering::SeqCst);
                 ei.fetch_add(recs.len(), Ordering::SeqCst);
+                if reject.swap(false, Ordering::SeqCst) {
+                    continue; // disconnect after the retry has acquired its rows
+                }
                 let mut imgs_meta = Vec::new();
                 let mut total_rows = 0usize;
                 for r in recs {
@@ -3155,6 +3160,24 @@ pub(crate) mod tests {
         assert_eq!(app.sparse_slots.available_permits(), available);
         assert_eq!(app.image_rows.in_flight(), 0);
 
+        // Block the probe on the session lock. Cancelling the waiter must not leave
+        // the blocking task holding the body permit once it finishes.
+        let prepared = prepare(&app.cfg, &image_request(1)).unwrap();
+        {
+            let lock = app.sessions.lock().unwrap();
+            let mut probe = Box::pin(admit_images(&app, prepared));
+            use std::future::Future;
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+            assert!(probe.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(app.sparse_slots.available_permits(), available - 1);
+            drop(probe);
+            drop(lock);
+        }
+        let permits = tokio::time::timeout(Duration::from_secs(3), app.sparse_slots.acquire_many(available as u32))
+            .await.unwrap().unwrap();
+        drop(permits);
+        assert_eq!(app.image_rows.in_flight(), 0);
+
         // Turn 1 (cold): 2 images -> encoder called once with 2 images, full FLAG_IMAGES
         let m1 = json!([{"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]}]);
         let e1 = run_turn(m1.clone()).await;
@@ -3170,6 +3193,16 @@ pub(crate) mod tests {
         let full = app.image_rows.reserve(app.image_rows.max()).unwrap();
         let cold = prepare(&app.cfg, &image_request(1)).unwrap();
         assert_eq!(admit_images(&app, cold).await.err().unwrap().status, StatusCode::TOO_MANY_REQUESTS);
+        // Simulate a reconnect to a dense-only engine after sparse admission.
+        let req = json!({"messages":m2, "max_tokens":8});
+        let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let mut dense = info.clone();
+        dense.caps &= !HELLO_CAP_SPARSE_IMAGES;
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let err = start_images(&app, &p, pass, dense, Instant::now()).await.err().unwrap();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(enc_calls.load(Ordering::SeqCst), 1);
+        drop(p);
         let e2 = run_turn(m2.clone()).await;
         drop(full);
         assert_eq!(app.image_rows.in_flight(), 0);
@@ -3220,6 +3253,22 @@ pub(crate) mod tests {
         assert_eq!(enc_calls.load(Ordering::SeqCst), 3);
         drop((gen, p, full));
         assert_eq!(app.image_rows.in_flight(), 0);
+
+        // A failed encoder RPC after grow_to must return the entire budget on exit.
+        run_turn(m1.clone()).await;
+        let req = json!({"messages":m2, "max_tokens":8});
+        let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(app.image_rows.in_flight(), 0);
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        evict_next.store(true, Ordering::SeqCst);
+        reject_encode.store(true, Ordering::SeqCst);
+        let mut gen = start(&app, &p, pass, Instant::now()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(collect(&mut gen).await.is_err());
+        assert!(!reject_encode.load(Ordering::SeqCst));
+        assert!(app.image_rows.in_flight() > 0);
+        drop((gen, p));
+        assert_eq!(app.image_rows.in_flight(), 0);
+        assert!(app.image_rows.reserve(app.image_rows.max()).is_ok());
 
         enc_task.abort();
         eng_task.abort();
