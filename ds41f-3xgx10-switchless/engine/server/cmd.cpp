@@ -22,6 +22,7 @@
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
+#include "server/memwatch.h"
 
 namespace srv {
 
@@ -58,15 +59,35 @@ void pin_self(int cpu) {
   pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
 
-Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
-  th = std::thread([this, timeout_s, &ring] {
-    while (!stop) {
+Watchdog::Watchdog(int timeout_s, comm::Ring& ring, int rank, uint64_t mem_floor) {
+  th = std::thread([this, timeout_s, &ring, rank, mem_floor] {
+    constexpr double gib = 1073741824.0;
+    memwatch::State mem{mem_floor};
+    for (unsigned tick = 0; !stop; ++tick) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       const double t = started;
       if (t > 0 && now_s() - t > timeout_s) {
         std::fprintf(stderr, "watchdog: step running for %d s, aborting\n%s\n", timeout_s, ring.describe().c_str());
         std::fflush(stderr);
         _exit(3);
+      }
+      if (tick % 2) continue;  // check box memory once a second
+      const uint64_t avail = memwatch::available();
+      switch (mem.step(avail)) {
+        case memwatch::Say::kNothing: break;
+        case memwatch::Say::kLow:
+          std::fprintf(stderr, "WARN: rank %d: this box is low on memory: %.2f GiB available\n", rank, avail / gib);
+          break;
+        case memwatch::Say::kClear:
+          std::fprintf(stderr, "rank %d: %.2f GiB available again (the least was %.2f)\n", rank, avail / gib,
+                       mem.least / gib);
+          break;
+        case memwatch::Say::kLeave:  // status 3 and no core, as for a dead peer: the ring goes down and the
+                                     // service starts it again, where a box out of memory takes itself down
+          std::fprintf(stderr, "rank %d: %.2f GiB available, under the floor of %.2f (--mem-floor-mib): leaving the ring\n",
+                       rank, avail / gib, mem_floor / gib);
+          std::fflush(stderr);
+          _exit(3);
       }
     }
   });
