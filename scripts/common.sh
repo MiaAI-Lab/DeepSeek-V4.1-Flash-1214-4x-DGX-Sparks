@@ -897,7 +897,7 @@ build_service_env() {
   local fargs="--tokenizer $CHECKPOINT_DIR/tokenizer.json --encoding $ENCODING --model-name $MODEL_NAME"
   fargs+=" --max-tokens $MAX_TOKENS --table-sessions $TABLE_SESSIONS --table-tokens $TABLE_TOKENS"
   if [[ "$VISION" == 1 ]]; then
-    fargs+=" --vision-addr $(vision_addr) --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
+    fargs+=" --vision-addr $(vision_addr) --max-images $VISION_MAX_IMAGES --max-image-rows $VISION_MAX_ROWS --max-image-rows-in-flight $VISION_MAX_ROWS_IN_FLIGHT"
   fi
   [[ "$PREDICTION" != 1 ]] || fargs+=" --prediction"
   [[ "$THINKING" != 1 ]] || fargs+=" --thinking"

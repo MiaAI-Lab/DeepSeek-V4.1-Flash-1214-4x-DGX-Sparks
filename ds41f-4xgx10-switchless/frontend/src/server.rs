@@ -62,6 +62,8 @@ pub struct ServerConfig {
     pub hold: Duration,
     /// vision: the image encoder's address (host:port); None: image input is refused as before
     pub vision_addr: Option<String>,
+    /// Combined still images and extracted frames, including cached images.
+    pub max_images: usize,
     /// vision: the most rows (image tokens) the images of one request may take together
     /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
     pub max_image_rows: usize,
@@ -802,8 +804,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     let prompt = encoded.text;
     let special_spans = encoded.special_spans;
-    if images.len() > crate::vision::MAX_IMAGES {
-        return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
+    if images.len() > cfg.max_images {
+        return Err(format!("at most {} images per request", cfg.max_images));
     }
 
     // sampling and limits
@@ -1818,7 +1820,7 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
             format!("server under unified-memory pressure ({}, {avail_mib} MiB available); retry shortly", lvl.as_str()),
         ));
     }
-    if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
+    if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref(), app.cfg.max_images).await {
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
     let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
@@ -2294,6 +2296,7 @@ pub(crate) mod tests {
             dump_dir: None,
             hold: Duration::from_secs(600),
             vision_addr: None,
+            max_images: crate::vision::MAX_IMAGES,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             body_timeout: Some(Duration::from_secs(DEFAULT_BODY_TIMEOUT_S)),
@@ -2766,6 +2769,9 @@ pub(crate) mod tests {
         assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 100);
         r["messages"][0]["content"] = json!(vec![image; 101]);
         assert_eq!(prepare(&cfg, &r).err().unwrap(), "at most 100 images per request");
+        cfg.max_images = 50;
+        assert!(prepare(&cfg, &image_request(50)).is_ok());
+        assert_eq!(prepare(&cfg, &image_request(51)).err().unwrap(), "at most 50 images per request");
     }
 
     #[test]
@@ -3082,6 +3088,7 @@ pub(crate) mod tests {
         assert_eq!(info.caps, HELLO_CAP_SPARSE_IMAGES);
         let mut scfg = cfg();
         scfg.vision_addr = Some(enc_addr);
+        scfg.max_images = 3;
         scfg.encoding = Encoding::V41_1214;
         let app = Arc::new(App::new(scfg, tok, client));
 
@@ -3132,7 +3139,17 @@ pub(crate) mod tests {
             {"role": "assistant", "content": "OK"},
             {"role": "user", "content": [{"type": "text", "text": "and this one"}, img_c]}
         ]);
-        let e3 = run_turn(m3).await;
+        let e3 = run_turn(m3.clone()).await;
+        let mut over = m3;
+        over.as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"OK"}),
+            json!({"role":"user","content":[img_a]}),
+        ]);
+        let req = json!({"messages":over, "max_tokens":8});
+        // The warm prefix covers three images; the encoder would only see the fourth.
+        let err = admit(&app, req, None, Instant::now()).await.err().expect("cached images count too");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "at most 3 images per request");
         assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (2, 3), "only the 1 new image should be encoded");
         assert!(e3.usage.cached > 0);
 

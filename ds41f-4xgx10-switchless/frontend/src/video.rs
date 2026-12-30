@@ -93,7 +93,7 @@ fn replace(content: &mut Value, parts: &mut std::vec::IntoIter<Vec<Value>>) {
     }
 }
 
-pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
+pub async fn expand(req: &mut Value, addr: Option<&str>, max_images: usize) -> Result<(), String> {
     let Some(messages) = req.get("messages").and_then(Value::as_array) else { return Ok(()) };
     let (mut videos, mut images) = (Vec::new(), 0);
     for m in messages {
@@ -106,9 +106,9 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
-    let budget = MAX_IMAGES.saturating_sub(images);
+    let budget = max_images.saturating_sub(images);
     if videos.len() > budget {
-        return Err(invalid("at most 100 images and video frames combined per request"));
+        return Err(invalid(&format!("at most {max_images} images and video frames combined per request")));
     }
     let timeout = Duration::from_secs(90 + 80 * videos.len() as u64);
     let (reply, _) = exchange(addr, &json!({"videos": videos, "frame_budget": budget}), timeout, 0).await?;
@@ -191,8 +191,8 @@ mod tests {
         content.extend(vec![still; 30]);
         content.push(json!({"type": "text", "text": "what happens?"}));
         let mut r = json!({"messages": [{"role": "user", "content": content}]});
-        expand(&mut r, Some(&addr)).await.unwrap();
-        assert_eq!(enc.await.unwrap()["frame_budget"], 70, "the clip may use the images the request has not used");
+        expand(&mut r, Some(&addr), 62).await.unwrap();
+        assert_eq!(enc.await.unwrap()["frame_budget"], 32, "the clip may use the images the request has not used");
         // every frame is an image part now, in the request's order: 32 frames, then the 30 images
         let records: Vec<Value> = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").map(|p| p["image_url"].clone()).collect();
         assert_eq!(records.len(), 62);
@@ -215,9 +215,21 @@ mod tests {
     async fn text_unchanged_and_video_requires_encoder() {
         let mut r = json!({"messages":[{"role":"user","content":"hello"}]});
         let old = r.clone();
-        expand(&mut r, None).await.unwrap();
+        expand(&mut r, None, 1).await.unwrap();
         assert_eq!(r, old);
         r["messages"][0]["content"] = json!([{"type":"video_url","video_url":"https://example.com/a.mp4"}]);
-        assert!(expand(&mut r, None).await.unwrap_err().contains("--vision-addr"));
+        assert!(expand(&mut r, None, 1).await.unwrap_err().contains("--vision-addr"));
+    }
+
+    #[tokio::test]
+    async fn video_needs_budget_after_still_images() {
+        let mut r = json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+            {"type":"video_url","video_url":"https://example.com/a.mp4"}
+        ]}]});
+        assert_eq!(
+            expand(&mut r, Some("unused"), 1).await.unwrap_err(),
+            "cannot read the video: at most 1 images and video frames combined per request"
+        );
     }
 }
