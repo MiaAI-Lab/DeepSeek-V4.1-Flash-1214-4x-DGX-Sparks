@@ -263,12 +263,21 @@ fn script(prompt: &str) -> Script {
         r.find("</tool_result>").map_or(r, |e| &r[..e])
     });
     let mut prefix = String::new();
+    let mut text = String::new();
+    let mut endless = false;
+    if thinking && last_user.contains("MOCK_THINK_LOOP") {
+        // Loop inside `<think>` without closing it; once the front-end injects `</think>` and
+        // resubmits (`thinking == false`), fall through below to emit the answer (or a second
+        // loop when `MOCK_THINK_LOOP_TWICE` is requested).
+        prefix.push_str("Initial reasoning before stall. ");
+        text.push_str("Need final answer now please check again. ");
+        endless = true;
+        return Script { prefix, body: text, endless };
+    }
     if thinking {
         prefix.push_str(&format!("Mock reasoning: the last turn has {} characters.", last_user.chars().count()));
         prefix.push_str(THINK_END);
     }
-    let mut text = String::new();
-    let mut endless = false;
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
     } else if let (Some(p), true) = (last_user.find("MOCK_TOOL "), has_tools) {
@@ -277,7 +286,7 @@ fn script(prompt: &str) -> Script {
         let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
         text.push_str("Calling the tool.");
         text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
-    } else if last_user.contains("MOCK_LOOP") {
+    } else if last_user.contains("MOCK_THINK_LOOP_TWICE") || last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;
     } else if let Some(p) = last_user.find("MOCK_LONG") {

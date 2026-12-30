@@ -1603,6 +1603,11 @@ impl StreamParser {
         }
     }
 
+    /// True while parsing inside the `<think>...</think>` reasoning block.
+    pub fn in_reasoning(&self) -> bool {
+        self.phase == Phase::Reasoning
+    }
+
     /// True while parsing inside a DSML tool-call block (after the block-start marker).
     pub fn in_tool_block(&self) -> bool {
         matches!(self.phase, Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam)

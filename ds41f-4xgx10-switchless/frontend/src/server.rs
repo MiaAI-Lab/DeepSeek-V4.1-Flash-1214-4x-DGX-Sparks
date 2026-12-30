@@ -1021,12 +1021,78 @@ impl SparseImageFallback {
     }
 }
 
+/// One-shot recovery state when `LoopGuard` trips inside `Phase::Reasoning`.
+enum ThinkRecovery {
+    /// Eligible to close `</think>` and continue once on the same engine session.
+    Armed { template: Submit, max_context: usize },
+    /// Leg 1 cancelled; draining until leg 1's `Done` arrives before submitting leg 2.
+    Draining { template: Submit, next_max_new: u32 },
+    /// Leg 2 is in flight; carries leg 1's cached-token count, engine timings, and the token
+    /// offset where post-`</think>` loop detection starts.
+    Active {
+        cached_tokens: u32,
+        prefill_us: u64,
+        queue_us: u64,
+        decode_us: u64,
+        guard_start: usize,
+    },
+    /// Not applicable (non-thinking request, logprobs requested, missing `</think>` token, or
+    /// image request on an engine without sparse-image support).
+    Off,
+}
+
+impl ThinkRecovery {
+    fn arm(app: &App, mode: ThinkingMode, has_images: bool, info: &crate::protocol::HelloEngine, submit: &Submit) -> Self {
+        if app.cfg.loop_guard.is_none() || mode != ThinkingMode::Thinking || (submit.flags & FLAG_LOGPROBS) != 0 {
+            return ThinkRecovery::Off;
+        }
+        let Some(te) = app.think_end_id else {
+            return ThinkRecovery::Off;
+        };
+        if submit.stop_ids.contains(&te) || (has_images && (info.caps & HELLO_CAP_SPARSE_IMAGES) == 0) {
+            return ThinkRecovery::Off;
+        }
+        ThinkRecovery::Armed {
+            template: Submit {
+                req_id: 0,
+                session_id: submit.session_id,
+                base_session_id: 0,
+                seed: submit.seed,
+                temperature: submit.temperature,
+                top_p: submit.top_p,
+                top_k: submit.top_k,
+                max_new_tokens: submit.max_new_tokens,
+                flags: submit.flags & !(FLAG_IMAGES | FLAG_IMAGES_SPARSE),
+                n_top_logprobs: 0,
+                prefix_hint: 0,
+                stop_ids: submit.stop_ids.clone(),
+                prompt: Vec::new(),
+                images: None,
+                prediction: submit.prediction.clone(),
+            },
+            max_context: info.max_context as usize,
+        }
+    }
+
+    fn is_draining(&self) -> bool {
+        matches!(self, ThinkRecovery::Draining { .. })
+    }
+
+    fn guard_start(&self) -> usize {
+        match self {
+            ThinkRecovery::Active { guard_start, .. } => *guard_start,
+            _ => 0,
+        }
+    }
+}
+
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 pub(crate) struct Gen {
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
     req_id: u64,
+    dump_req_id: u64,
     session_id: u64,
     prompt_text: String,
     pub(crate) prompt_ids: Vec<u32>,
@@ -1037,6 +1103,7 @@ pub(crate) struct Gen {
     img_adaptive: bool,
     img_max_rows: usize,
     sparse_fallback: Option<SparseImageFallback>,
+    think_recovery: ThinkRecovery,
     submitted: bool,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
@@ -1097,7 +1164,7 @@ impl Gen {
                     }
                     for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
-                        if self.stopped.is_some() {
+                        if self.stopped.is_some() || self.think_recovery.is_draining() {
                             continue;
                         }
                         self.kept = self.ids.len();
@@ -1154,8 +1221,9 @@ impl Gen {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
                         } else if let Some(g) = &self.app.cfg.loop_guard {
-                            let out_ids = &self.ids[..self.kept];
-                            let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
+                            let guard_start = self.think_recovery.guard_start();
+                            let out_ids = &self.ids[guard_start..self.kept];
+                            let from = guard_start + out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             let hit_loop = if self.parser.in_tool_block() {
@@ -1164,10 +1232,7 @@ impl Gen {
                                 g.check(out_ids, &tail)
                             };
                             if let Some(keep) = hit_loop {
-                                eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
-                                self.loop_aborted = true;
-                                self.stopped = Some(Finish::Stop);
-                                self.app.engine.cancel(self.req_id);
+                                self.on_loop_detected(out_ids.len(), keep);
                             }
                         }
                     }
@@ -1213,14 +1278,41 @@ impl Gen {
                             }
                         }
                     }
+                    if self.think_recovery.is_draining() && d.reason != DoneReason::Error && d.reason != DoneReason::NeedImages {
+                        match self.continue_after_think_loop(&d, out) {
+                            Ok(true) => {
+                                if !out.is_empty() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.done = true;
+                                self.context.take();
+                                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                                self.app.engine.release(self.session_id);
+                                return Some(Err(e));
+                            }
+                        }
+                    }
                     self.sparse_fallback = None;
                     self.done = true;
                     // the engine is done with it: its tokens leave the in-flight context now
                     self.context.take();
-                    if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
+                    let recovery_evicted_images =
+                        d.reason == DoneReason::NeedImages && matches!(self.think_recovery, ThinkRecovery::Active { .. });
+                    if d.reason == DoneReason::Error || (d.reason == DoneReason::NeedImages && !recovery_evicted_images) {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
+                    }
+                    if recovery_evicted_images {
+                        eprintln!(
+                            "req {} session {}: image session evicted before reasoning-loop continuation; ending with length",
+                            self.req_id, self.session_id
+                        );
+                        self.stopped = Some(Finish::Length);
                     }
                     if self.stopped.is_none() {
                         self.flush(out);
@@ -1248,21 +1340,35 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    let evicted = self.app.sessions.lock().unwrap().finish_images_meta(
-                        self.session_id,
-                        &self.prompt_text,
-                        &self.prompt_ids,
-                        &self.spans,
-                        &self.img_fps,
-                        self.img_adaptive,
-                        self.img_max_rows,
-                        &self.ids,
-                        &self.app.tok,
-                    );
-                    for s in evicted {
-                        self.app.engine.release(s);
+                    if recovery_evicted_images {
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                    } else {
+                        let evicted = self.app.sessions.lock().unwrap().finish_images_meta(
+                            self.session_id,
+                            &self.prompt_text,
+                            &self.prompt_ids,
+                            &self.spans,
+                            &self.img_fps,
+                            self.img_adaptive,
+                            self.img_max_rows,
+                            &self.ids,
+                            &self.app.tok,
+                        );
+                        for s in evicted {
+                            self.app.engine.release(s);
+                        }
                     }
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    let (cached_tokens, prefill_us, queue_us, decode_us) = match self.think_recovery {
+                        ThinkRecovery::Active { cached_tokens, prefill_us, queue_us, decode_us, .. } => (
+                            cached_tokens,
+                            prefill_us.saturating_add(d.prefill_us),
+                            queue_us.saturating_add(d.queue_us),
+                            decode_us.saturating_add(d.decode_us),
+                        ),
+                        _ => (d.cached_tokens, d.prefill_us, d.queue_us, d.decode_us),
+                    };
+                    let usage = Usage { prompt: self.prompt_ids.len(), cached: cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
                     if let Some(first_token) = self.first_token {
@@ -1271,16 +1377,16 @@ impl Gen {
                         completed.prompt_tokens += prompt;
                         completed.cached_tokens += u64::from(usage.cached).min(prompt);
                         completed.ttft += first_token - self.received_at;
-                        completed.prefill += Duration::from_micros(d.prefill_us);
-                        completed.queue += Duration::from_micros(d.queue_us);
-                        completed.decode += Duration::from_micros(d.decode_us);
+                        completed.prefill += Duration::from_micros(prefill_us);
+                        completed.queue += Duration::from_micros(queue_us);
+                        completed.decode += Duration::from_micros(decode_us);
                         completed.count += 1;
                     }
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
-                        let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
+                        let rec = json!({"req_id": self.dump_req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
                             "usage": usage.json(), "ttft_s": ttft, "total_s": total});
-                        if let Err(e) = std::fs::write(dir.join(format!("{:06}.out.json", self.req_id)), rec.to_string()) {
+                        if let Err(e) = std::fs::write(dir.join(format!("{:06}.out.json", self.dump_req_id)), rec.to_string()) {
                             eprintln!("dump: {e}");
                         }
                     }
@@ -1349,6 +1455,123 @@ impl Gen {
             let tail = self.stopper.finish();
             self.emit_passed(&tail, out);
         }
+    }
+
+    fn loop_phase(&self) -> &'static str {
+        if self.parser.in_reasoning() {
+            "reasoning"
+        } else if self.parser.in_tool_block() {
+            "tool"
+        } else {
+            "content"
+        }
+    }
+
+    fn remaining_after_think_close(&self, max_new_tokens: u32, max_context: usize) -> u32 {
+        let used = (self.kept as u64).saturating_add(1);
+        let rem_tokens = (max_new_tokens as u64).saturating_sub(used);
+        let rem_ctx = max_context.saturating_sub(self.prompt_ids.len().saturating_add(self.kept).saturating_add(1)) as u64;
+        rem_tokens.min(rem_ctx).min(u32::MAX as u64) as u32
+    }
+
+    fn on_loop_detected(&mut self, window_len: usize, keep: usize) {
+        let phase = self.loop_phase();
+        self.app.engine.cancel(self.req_id);
+        if self.parser.in_reasoning() {
+            if let ThinkRecovery::Armed { template, max_context } = std::mem::replace(&mut self.think_recovery, ThinkRecovery::Off) {
+                let next_max_new = self.remaining_after_think_close(template.max_new_tokens, max_context);
+                if next_max_new > 0 {
+                    eprintln!(
+                        "req {}: repetition loop in {phase} after {window_len} tokens (keeping {keep}); closing </think> to continue (max_new {next_max_new})",
+                        self.req_id
+                    );
+                    self.think_recovery = ThinkRecovery::Draining { template, next_max_new };
+                    return;
+                }
+                eprintln!(
+                    "req {}: repetition loop in {phase} after {window_len} tokens (keeping {keep}); no token budget left to continue",
+                    self.req_id
+                );
+                self.loop_aborted = true;
+                self.stopped = Some(Finish::Length);
+                return;
+            }
+        }
+        eprintln!("req {}: repetition loop in {phase} after {window_len} tokens; keeping {keep}", self.req_id);
+        self.loop_aborted = true;
+        self.stopped = Some(Finish::Stop);
+    }
+
+    /// Synchronously closes `</think>` after leg 1's `Done` and submits leg 2 on the same session.
+    /// Returns `Ok(true)` if leg 2 was submitted, `Ok(false)` if a client stop string terminated
+    /// the stream during the transition, or `Err` if submission failed.
+    fn continue_after_think_loop(&mut self, leg1: &crate::protocol::Done, out: &mut Vec<Delta>) -> Result<bool, String> {
+        let ThinkRecovery::Draining { mut template, next_max_new } = std::mem::replace(&mut self.think_recovery, ThinkRecovery::Off) else {
+            return Ok(false);
+        };
+        let Some(te) = self.app.think_end_id else {
+            self.stopped = Some(Finish::Stop);
+            return Ok(false);
+        };
+        // Drop any post-cancel burst tokens so engine history and client stream stay identical.
+        self.ids.truncate(self.kept);
+        self.gen_ends.truncate(self.kept);
+        self.gen_bytes.truncate(self.gen_ends.last().copied().unwrap_or(0));
+
+        // Flush any incomplete UTF-8 sequence at the cut before emitting authenticated `</think>`.
+        let mut pre = String::new();
+        self.dec.finish(&mut pre);
+        if !pre.is_empty() && self.push_stop_text(&pre, None, out) {
+            self.stopped = Some(Finish::Stop);
+            return Ok(false);
+        }
+        self.ids.push(te);
+        self.kept = self.ids.len();
+        let te_bytes = self.app.tok.token_bytes(te);
+        self.gen_bytes.extend_from_slice(te_bytes);
+        self.gen_ends.push(self.gen_bytes.len());
+        let mut te_text = String::new();
+        self.dec.push(&self.app.tok, te, &mut te_text);
+        if self.push_stop_text(&te_text, Some(ControlMarker::ThinkEnd), out) {
+            self.stopped = Some(Finish::Stop);
+            return Ok(false);
+        }
+
+        let mut cont_prompt = Vec::with_capacity(self.prompt_ids.len() + self.ids.len());
+        cont_prompt.extend_from_slice(&self.prompt_ids);
+        cont_prompt.extend_from_slice(&self.ids);
+        let cont_len = cont_prompt.len();
+        template.prefix_hint = (cont_len - 1) as u32;
+        template.max_new_tokens = next_max_new;
+        template.prompt = cont_prompt;
+        if !self.spans.is_empty() {
+            let starts: Vec<u32> = self.spans.iter().map(|&(s, _, _)| s).collect();
+            let rows: Vec<u32> = self.spans.iter().map(|&(_, r, _)| r).collect();
+            let hashes: Vec<u64> = self.spans.iter().map(|&(_, _, h)| h).collect();
+            template.flags |= FLAG_IMAGES | FLAG_IMAGES_SPARSE;
+            template.images = Some(crate::vision::sparse_payload(&starts, &rows, &hashes, 0, 0, &[]));
+        }
+        let old_req_id = self.req_id;
+        // Release leg 1's gauge share before taking leg 2's so the gauge never double-counts.
+        self.context.take();
+        let (req_id, rx) = self.app.engine.submit(template)?;
+        self.req_id = req_id;
+        self.rx = rx;
+        self.submitted = true;
+        self.context = Some(ContextShare::new(&self.app.context_tokens, cont_len));
+        self.think_recovery = ThinkRecovery::Active {
+            cached_tokens: leg1.cached_tokens,
+            prefill_us: leg1.prefill_us,
+            queue_us: leg1.queue_us,
+            decode_us: leg1.decode_us,
+            guard_start: self.kept,
+        };
+        eprintln!(
+            "req {old_req_id} -> {req_id} session {}: closed reasoning loop at {} tokens, continuing (max_new {next_max_new})",
+            self.session_id,
+            self.kept - 1
+        );
+        Ok(true)
     }
 
     fn parser_was_thinking(&self) -> bool {
@@ -1513,6 +1736,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         images: None,
         prediction,
     };
+    let think_recovery = ThinkRecovery::arm(app, p.mode, false, &info, &submit);
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
@@ -1529,6 +1753,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         app: app.clone(),
         _pass: pass,
         req_id,
+        dump_req_id: req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
@@ -1538,6 +1763,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         img_adaptive: false,
         img_max_rows: 0,
         sparse_fallback: None,
+        think_recovery,
         submitted: true,
         rx,
         stop_ids,
@@ -1728,6 +1954,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
         }
     };
+    let think_recovery = ThinkRecovery::arm(app, p.mode, true, &info, &submit_template);
     let fallback = if skipped > 0 {
         guard.disarm_transfer_fork_pin();
         Some(SparseImageFallback {
@@ -1754,6 +1981,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         app: app.clone(),
         _pass: pass,
         req_id,
+        dump_req_id: req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
@@ -1763,6 +1991,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         img_adaptive: adaptive,
         img_max_rows: max_rows,
         sparse_fallback: fallback,
+        think_recovery,
         submitted: true,
         rx,
         stop_ids,
@@ -2927,28 +3156,7 @@ pub(crate) mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, UnixListener};
 
-        // Self-contained byte-level tokenizer with control tokens used by 1214 chat encoding.
-        let vocab: std::collections::HashMap<_, _> = crate::tokenizer::bytes_to_unicode()
-            .into_iter()
-            .enumerate()
-            .map(|(id, c)| (c.to_string(), id))
-            .collect();
-        let added = vec![
-            json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
-            json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
-            json!({"id": 2, "content": "<｜User｜>", "special": true, "normalized": false}),
-            json!({"id": 3, "content": "<｜Assistant｜>", "special": true, "normalized": false}),
-            json!({"id": 4, "content": "<｜System｜>", "special": true, "normalized": false}),
-            json!({"id": 5, "content": "<think>", "special": true, "normalized": false}),
-            json!({"id": 6, "content": "</think>", "special": true, "normalized": false}),
-            json!({"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}),
-        ];
-        let tok = Arc::new(
-            Tokenizer::from_json(
-                &json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string(),
-            )
-            .unwrap(),
-        );
+        let tok = test_byte_tokenizer();
 
         // Counting fake vision encoder: hashes each inline image using the exact sha256[:8] rule.
         let enc_calls = Arc::new(AtomicUsize::new(0));
@@ -3150,6 +3358,462 @@ pub(crate) mod tests {
         let e4 = run_turn(m4).await;
         assert_eq!(e4.usage.cached, 0, "evicted session fell back to cold prefill seamlessly");
         assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (3, 6), "fallback encoded all 3 omitted images");
+
+        enc_task.abort();
+        eng_task.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    fn test_byte_tokenizer() -> Arc<Tokenizer> {
+        let vocab: std::collections::HashMap<_, _> = crate::tokenizer::bytes_to_unicode()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id))
+            .collect();
+        let added = vec![
+            json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
+            json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
+            json!({"id": 2, "content": "<｜User｜>", "special": true, "normalized": false}),
+            json!({"id": 3, "content": "<｜Assistant｜>", "special": true, "normalized": false}),
+            json!({"id": 4, "content": "<｜System｜>", "special": true, "normalized": false}),
+            json!({"id": 5, "content": "<think>", "special": true, "normalized": false}),
+            json!({"id": 6, "content": "</think>", "special": true, "normalized": false}),
+            json!({"id": 7, "content": "｜DSML｜", "special": true, "normalized": false}),
+            json!({"id": crate::vision::IMAGE_TOKEN_ID, "content": crate::encoding::IMAGE_PLACEHOLDER, "special": true, "normalized": false}),
+        ];
+        Arc::new(
+            Tokenizer::from_json(
+                &json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string(),
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn wait_engine_ready(app: &App) {
+        for _ in 0..100 {
+            if app.engine.info().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("test engine did not connect");
+    }
+
+    #[tokio::test]
+    async fn reasoning_loop_closes_think_and_recovers_answer_across_apis_and_modes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tok = test_byte_tokenizer();
+        let sock = std::env::temp_dir().join(format!("dsfront-think-loop-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let mock_task = tokio::spawn(crate::mock::run(crate::mock::MockConfig {
+            socket: sock.clone(),
+            tok: tok.clone(),
+            delay: Duration::ZERO,
+            prefill_tok_per_s: 0.0,
+            max_context: 16384,
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut c = cfg();
+        c.default_thinking = true;
+        c.loop_guard = Some(LoopGuard::default());
+        let engine = EngineClient::start(sock.clone());
+        let app = App::new(c, tok.clone(), engine);
+        wait_engine_ready(&app).await;
+        let routes = router(app.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await
+                .unwrap();
+        });
+
+        let post_json = |uri: &'static str, body: Value| async move {
+            let payload = body.to_string();
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST {uri} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8(raw).unwrap();
+            let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            // Decode chunked transfer-encoding when streaming SSE responses.
+            let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                let mut out = String::new();
+                let mut rest = body_part;
+                while let Some((sz, after)) = rest.split_once("\r\n") {
+                    let n = usize::from_str_radix(sz.trim(), 16).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    out.push_str(&after[..n]);
+                    rest = &after[n + 2..];
+                }
+                out
+            } else {
+                body_part.to_string()
+            };
+            (StatusCode::from_u16(status).unwrap(), decoded)
+        };
+
+        // 1. OpenAI non-streaming: recovers from reasoning loop into a real answer.
+        let (st, raw) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP alpha"}], "max_tokens": 2000}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop");
+        assert!(choice["message"]["reasoning_content"].as_str().unwrap().contains("Initial reasoning before stall."));
+        assert!(
+            choice["message"]["content"].as_str().unwrap().contains("Mock reply to: MOCK_THINK_LOOP alpha"),
+            "expected recovered content, got {v}"
+        );
+        let usage = &v["usage"];
+        let comp = usage["completion_tokens"].as_u64().unwrap();
+        let reas = usage["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap();
+        assert!(reas > 0 && reas < comp, "reasoning ({reas}) must be strictly less than completion ({comp})");
+        assert_eq!(app.context_tokens.load(Ordering::Relaxed), 0);
+
+        // 2. Follow-up turn on the recovered conversation reuses KV cache cleanly.
+        let (st2, raw2) = post_json(
+            "/v1/chat/completions",
+            json!({
+                "messages": [
+                    {"role": "user", "content": "MOCK_THINK_LOOP alpha"},
+                    {"role": "assistant", "content": choice["message"]["content"]},
+                    {"role": "user", "content": "follow up"}
+                ],
+                "max_tokens": 200
+            }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "{raw2}");
+        let v2: Value = serde_json::from_str(&raw2).unwrap();
+        assert!(v2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
+
+        // 3. OpenAI streaming SSE: streams reasoning, transitions cleanly to content, single finish_reason.
+        let (st_s, sse) = post_json(
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "MOCK_THINK_LOOP beta"}],
+                "max_tokens": 2000,
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            }),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK, "{sse}");
+        let (mut r_acc, mut c_acc, mut finishes) = (String::new(), String::new(), Vec::new());
+        for line in sse.lines() {
+            let Some(data) = line.strip_prefix("data: ") else { continue };
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(data).unwrap();
+            if let Some(ch) = chunk["choices"].as_array().and_then(|a| a.first()) {
+                if let Some(s) = ch["delta"]["reasoning_content"].as_str() {
+                    r_acc.push_str(s);
+                }
+                if let Some(s) = ch["delta"]["content"].as_str() {
+                    c_acc.push_str(s);
+                }
+                if let Some(f) = ch["finish_reason"].as_str() {
+                    finishes.push(f.to_string());
+                }
+            }
+        }
+        assert!(r_acc.contains("Initial reasoning before stall."), "{r_acc:?}");
+        assert!(c_acc.contains("Mock reply to: MOCK_THINK_LOOP beta"), "{c_acc:?}");
+        assert_eq!(finishes, vec!["stop".to_string()]);
+
+        // 4. Anthropic /v1/messages non-streaming: thinking block + non-empty text block + end_turn.
+        let (st_a, raw_a) = post_json(
+            "/v1/messages",
+            json!({
+                "model": "test",
+                "max_tokens": 2000,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [{"role": "user", "content": "MOCK_THINK_LOOP gamma"}]
+            }),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "{raw_a}");
+        let va: Value = serde_json::from_str(&raw_a).unwrap();
+        assert_eq!(va["stop_reason"], "end_turn");
+        let blocks = va["content"].as_array().unwrap();
+        assert!(blocks.iter().any(|b| b["type"] == "thinking" && !b["thinking"].as_str().unwrap_or("").is_empty()));
+        assert!(blocks.iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap_or("").contains("Mock reply to: MOCK_THINK_LOOP gamma")));
+
+        // 5. Tool call after think-loop recovery.
+        let (st_t, raw_t) = post_json(
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "MOCK_THINK_LOOP MOCK_TOOL read {\"path\":\"notes.txt\"}"}],
+                "tools": [{"type": "function", "function": {"name": "read", "description": "Read", "parameters": {"type": "object"}}}],
+                "max_tokens": 2000
+            }),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::OK, "{raw_t}");
+        let vt: Value = serde_json::from_str(&raw_t).unwrap();
+        assert_eq!(vt["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(vt["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read");
+
+        // 6. Max-1-recovery cap: second loop after </think> stops cleanly without infinite redirect.
+        let (st_2, raw_2) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP_TWICE"}], "max_tokens": 2000}),
+        )
+        .await;
+        assert_eq!(st_2, StatusCode::OK, "{raw_2}");
+        let v_twice: Value = serde_json::from_str(&raw_2).unwrap();
+        assert_eq!(v_twice["choices"][0]["finish_reason"], "stop");
+        assert!(v_twice["choices"][0]["message"]["content"].as_str().unwrap().contains("Let me think about this again."));
+        assert!(v_twice["usage"]["completion_tokens"].as_u64().unwrap() < 800);
+
+        // 7. Exhausted max_tokens right at loop trigger returns finish_reason "length" (not "stop").
+        let exact_trigger = reas as u32;
+        let (st_l, raw_l) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP alpha"}], "max_tokens": exact_trigger}),
+        )
+        .await;
+        assert_eq!(st_l, StatusCode::OK, "{raw_l}");
+        let vl: Value = serde_json::from_str(&raw_l).unwrap();
+        assert_eq!(vl["choices"][0]["finish_reason"], "length");
+
+        // 8. logprobs: true skips synthetic </think> injection so no fake logprobs are fabricated.
+        let (st_lp, raw_lp) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP alpha"}], "max_tokens": 2000, "logprobs": true}),
+        )
+        .await;
+        assert_eq!(st_lp, StatusCode::OK, "{raw_lp}");
+        let vlp: Value = serde_json::from_str(&raw_lp).unwrap();
+        assert_eq!(vlp["choices"][0]["message"]["content"], "");
+        let lp_arr = vlp["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(lp_arr.len() as u64, vlp["usage"]["completion_tokens"].as_u64().unwrap());
+
+        // 9. Client stop string "</think>" is honored during transition without resubmitting.
+        let (st_st, raw_st) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_THINK_LOOP alpha"}], "max_tokens": 2000, "stop": ["</think>"]}),
+        )
+        .await;
+        assert_eq!(st_st, StatusCode::OK, "{raw_st}");
+        let vst: Value = serde_json::from_str(&raw_st).unwrap();
+        assert_eq!(vst["choices"][0]["finish_reason"], "stop");
+        assert_eq!(vst["choices"][0]["message"]["content"], "");
+
+        // 10. Classic content loop (MOCK_LOOP) keeps exact existing behavior.
+        let (st_c, raw_c) = post_json(
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "MOCK_LOOP"}], "max_tokens": 2000}),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "{raw_c}");
+        let vc: Value = serde_json::from_str(&raw_c).unwrap();
+        assert_eq!(vc["choices"][0]["finish_reason"], "stop");
+        assert!(vc["usage"]["completion_tokens"].as_u64().unwrap() < 400);
+        assert_eq!(app.context_tokens.load(Ordering::Relaxed), 0);
+
+        srv_task.abort();
+        mock_task.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn reasoning_loop_recovery_handles_post_cancel_burst_and_sparse_image_eviction() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UnixListener};
+
+        let tok = test_byte_tokenizer();
+        let enc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let enc_addr = enc_listener.local_addr().unwrap().to_string();
+        let enc_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = enc_listener.accept().await {
+                let mut n4 = [0u8; 4];
+                if s.read_exact(&mut n4).await.is_err() {
+                    continue;
+                }
+                let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+                s.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let recs = req["images"].as_array().unwrap();
+                let mut imgs_meta = Vec::new();
+                for r in recs {
+                    let fp = crate::vision::inline_fingerprint(r).unwrap();
+                    let h = u64::from_le_bytes(fp[..8].try_into().unwrap());
+                    imgs_meta.push(json!({"rows": 4u32, "hash": h}));
+                }
+                let hdr = json!({"ok": true, "images": imgs_meta}).to_string().into_bytes();
+                let rows_len = recs.len() * 4 * crate::vision::IMAGE_DIM * 2;
+                s.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
+                s.write_all(&hdr).await.unwrap();
+                s.write_all(&(rows_len as u64).to_le_bytes()).await.unwrap();
+                s.write_all(&vec![0x22u8; rows_len]).await.unwrap();
+            }
+        });
+
+        let sock = std::env::temp_dir().join(format!("dsfront-think-burst-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let ulistener = UnixListener::bind(&sock).unwrap();
+        let evict_leg2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leg2_info = Arc::new(Mutex::new(Vec::<(u32, usize, u32)>::new()));
+        let (ev_flag, leg2_log, tok_eng) = (evict_leg2.clone(), leg2_info.clone(), tok.clone());
+        let eng_task = tokio::spawn(async move {
+            let (stream, _) = ulistener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            let hello = crate::protocol::Frame::HelloEngine(crate::protocol::HelloEngine {
+                version: crate::protocol::VERSION,
+                max_context: 4096,
+                vocab_size: 200_000,
+                eos_id: 1,
+                max_sessions: 16,
+                name: "test-think-burst".into(),
+                caps: HELLO_CAP_SPARSE_IMAGES,
+            });
+            wr.write_all(&hello.encode()).await.unwrap();
+            while let Ok(Some((ty, res, payload))) = crate::protocol::read_frame(&mut rd).await {
+                let frame = crate::protocol::Frame::decode_with_reserved(ty, res, &payload, |_| 0).unwrap();
+                match frame {
+                    crate::protocol::Frame::Hello { .. } | crate::protocol::Frame::Cancel { .. } | crate::protocol::Frame::Release { .. } => {}
+                    crate::protocol::Frame::Submit(s) => {
+                        let is_leg2 = s.prompt.last() == Some(&6); // ends with </think>
+                        if !is_leg2 {
+                            // Single burst containing 64 identical 'x' tokens PLUS 5 extra tail tokens
+                            // past the loop trigger (simulating speculative burst / cancel latency).
+                            let mut burst = vec![b'x' as u32; 64];
+                            burst.extend_from_slice(&[b'T' as u32, b'A' as u32, b'I' as u32, b'L' as u32, b'!' as u32]);
+                            wr.write_all(
+                                &crate::protocol::Frame::Tokens(crate::protocol::Tokens {
+                                    req_id: s.req_id,
+                                    ids: burst,
+                                    logprobs: None,
+                                    top: None,
+                                })
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                            wr.write_all(
+                                &crate::protocol::Frame::Done(crate::protocol::Done {
+                                    req_id: s.req_id,
+                                    reason: DoneReason::Cancelled,
+                                    prompt_tokens: s.prompt.len() as u32,
+                                    cached_tokens: 11,
+                                    completion_tokens: 69,
+                                    queue_us: 100,
+                                    prefill_us: 200,
+                                    decode_us: 300,
+                                    error: String::new(),
+                                })
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            // Verify post-cancel "TAIL!" was stripped before </think>.
+                            let tail_text = tok_eng.decode(&s.prompt[s.prompt.len().saturating_sub(12)..]);
+                            assert!(!tail_text.contains("TAIL"), "post-cancel tail leaked into leg 2 prompt: {tail_text:?}");
+                            leg2_log.lock().unwrap().push((s.flags, s.images.as_ref().map_or(0, Vec::len), s.prefix_hint));
+                            if ev_flag.swap(false, Ordering::SeqCst) {
+                                wr.write_all(
+                                    &crate::protocol::Frame::Done(crate::protocol::Done {
+                                        req_id: s.req_id,
+                                        reason: DoneReason::NeedImages,
+                                        prompt_tokens: s.prompt.len() as u32,
+                                        cached_tokens: 0,
+                                        completion_tokens: 0,
+                                        queue_us: 10,
+                                        prefill_us: 20,
+                                        decode_us: 0,
+                                        error: String::new(),
+                                    })
+                                    .encode(),
+                                )
+                                .await
+                                .unwrap();
+                            } else {
+                                wr.write_all(
+                                    &crate::protocol::Frame::Tokens(crate::protocol::Tokens {
+                                        req_id: s.req_id,
+                                        ids: vec![b'O' as u32, b'K' as u32, 1],
+                                        logprobs: None,
+                                        top: None,
+                                    })
+                                    .encode(),
+                                )
+                                .await
+                                .unwrap();
+                                wr.write_all(
+                                    &crate::protocol::Frame::Done(crate::protocol::Done {
+                                        req_id: s.req_id,
+                                        reason: DoneReason::Stop,
+                                        prompt_tokens: s.prompt.len() as u32,
+                                        cached_tokens: s.prefix_hint,
+                                        completion_tokens: 3,
+                                        queue_us: 10,
+                                        prefill_us: 20,
+                                        decode_us: 30,
+                                        error: String::new(),
+                                    })
+                                    .encode(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut c = cfg();
+        c.default_thinking = true;
+        c.vision_addr = Some(enc_addr);
+        c.loop_guard = Some(LoopGuard::default());
+        let engine = EngineClient::start(sock.clone());
+        let app = App::new(c, tok.clone(), engine);
+        wait_engine_ready(&app).await;
+
+        let img = json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUFBQUFBQUE="}});
+        let req = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "describe"}, img]}], "max_tokens": 500});
+
+        // Case A: sparse-image leg-2 continuation succeeds with 0 image bytes sent and original cached_tokens preserved.
+        let p = prepare(&app.cfg, &req).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let mut g = start(&app, &p, pass, Instant::now()).await.ok().expect("start case A");
+        let (deltas, end) = collect(&mut g).await.ok().expect("collect case A");
+        assert_eq!(end.finish, Finish::Stop);
+        assert_eq!(end.usage.cached, 11, "cached_tokens must come from leg 1");
+        let content: String = deltas.into_iter().filter_map(|d| if let Delta::Content(s) = d { Some(s) } else { None }).collect();
+        assert_eq!(content, "OK");
+        {
+            let log = leg2_info.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0 & (FLAG_IMAGES | FLAG_IMAGES_SPARSE), FLAG_IMAGES | FLAG_IMAGES_SPARSE);
+            assert_eq!(log[0].1, 4 + 16 + 16, "0 BF16 bytes on leg-2 sparse continuation");
+        }
+
+        // Case B: mid-gap eviction causes leg 2 DoneReason::NeedImages -> graceful Finish::Length (no crash).
+        evict_leg2.store(true, Ordering::SeqCst);
+        let p2 = prepare(&app.cfg, &req).unwrap();
+        let pass2 = app.gate.enter(&app.engine).await.unwrap();
+        let mut g2 = start(&app, &p2, pass2, Instant::now()).await.ok().expect("start case B");
+        let (_deltas2, end2) = collect(&mut g2).await.ok().expect("collect case B");
+        assert_eq!(end2.finish, Finish::Length);
+        assert_eq!(app.context_tokens.load(Ordering::Relaxed), 0);
 
         enc_task.abort();
         eng_task.abort();
