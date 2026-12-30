@@ -938,31 +938,27 @@ run_smoke_test() {
   local host
   host=$(primary_lan_addr)
   local base="http://${host}:${PORT}"
-  local auth_args=()
-  if [[ "$API_KEY_FILE" != none ]]; then
-    auth_args=(-H "Authorization: Bearer $(cat "$API_KEY_FILE")")
-  fi
+  # the key reaches curl through a pipe (-H @<(...)), never through its command line; with no key file
+  # the pipe is empty and curl adds no header
+  bearer() { [[ "$API_KEY_FILE" == none ]] || printf 'Authorization: Bearer %s\n' "$(cat "$API_KEY_FILE")"; }
+  x_api_key() { [[ "$API_KEY_FILE" == none ]] || printf 'x-api-key: %s\n' "$(cat "$API_KEY_FILE")"; }
 
   log "Running smoke test against $base ..."
   curl -fsS --max-time 10 "$base/health" >/dev/null || fail E_SMOKE "/health failed on $base"
 
   local models
-  models=$(curl -fsS --max-time 10 "${auth_args[@]}" "$base/v1/models") || fail E_SMOKE "/v1/models failed"
+  models=$(curl -fsS --max-time 10 -H @<(bearer) "$base/v1/models") || fail E_SMOKE "/v1/models failed"
   [[ "$models" == *"$MODEL_NAME"* ]] || fail E_SMOKE "/v1/models missing $MODEL_NAME: $models"
 
   local oai
-  oai=$(curl -fsS --max-time 30 "${auth_args[@]}" "$base/v1/chat/completions" \
+  oai=$(curl -fsS --max-time 30 -H @<(bearer) "$base/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: pong\"}],\"max_tokens\":16,\"temperature\":0}") \
     || fail E_SMOKE "OpenAI /v1/chat/completions failed"
   [[ "${oai,,}" == *"pong"* ]] || fail E_SMOKE "OpenAI reply did not contain 'pong': $oai"
 
-  local ant_auth=()
-  if [[ "$API_KEY_FILE" != none ]]; then
-    ant_auth=(-H "x-api-key: $(cat "$API_KEY_FILE")")
-  fi
   local ant
-  ant=$(curl -fsS --max-time 30 "${ant_auth[@]}" "$base/v1/messages" \
+  ant=$(curl -fsS --max-time 30 -H @<(x_api_key) "$base/v1/messages" \
     -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" \
     -d "{\"model\":\"$MODEL_NAME\",\"max_tokens\":16,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: pong\"}]}") \
     || fail E_SMOKE "Anthropic /v1/messages failed"
