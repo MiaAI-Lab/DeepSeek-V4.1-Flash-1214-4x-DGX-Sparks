@@ -17,12 +17,13 @@ namespace srv {
 double now_s();
 void pin_self(int cpu);
 
-// Aborts the process when a step hangs (a collective waiting on a dead peer spins forever).
+// Ends the process when a step hangs (a collective waiting on a dead peer spins forever), and watches this
+// box's memory (memwatch.h): says when it runs low, and leaves the ring when it stays under mem_floor bytes.
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
   std::thread th;
-  Watchdog(int timeout_s, comm::Ring& ring);
+  Watchdog(int timeout_s, comm::Ring& ring, int rank, uint64_t mem_floor);
   ~Watchdog();
 };
 

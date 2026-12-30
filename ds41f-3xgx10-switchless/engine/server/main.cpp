@@ -294,6 +294,7 @@ struct Args {
   uint32_t seed = 1;
   std::string socket = "/tmp/dsgb10-engine.sock";
   double session_gib = 12, session_margin_gib = 2;
+  int mem_floor_mib = 1024;  // under this MemAvailable the rank leaves the ring (memwatch.h; 0: never)
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -389,6 +390,13 @@ Args parse(int argc, char** argv) {
     else if (s == "--socket") a.socket = val();
     else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
     else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str());
+    else if (s == "--mem-floor-mib") {
+      const auto v = val();
+      const char* end = v.data() + v.size();
+      const auto result = std::from_chars(v.data(), end, a.mem_floor_mib);
+      if (result.ec != std::errc{} || result.ptr != end || a.mem_floor_mib < 0)
+        die("--mem-floor-mib expects a non-negative integer");
+    }
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -834,7 +842,7 @@ int main(int argc, char** argv) {
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
-  Watchdog wd(a.step_timeout_s, ring);
+  Watchdog wd(a.step_timeout_s, ring, a.rank, (uint64_t)a.mem_floor_mib << 20);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");
