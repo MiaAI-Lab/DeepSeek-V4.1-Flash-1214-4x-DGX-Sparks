@@ -133,6 +133,8 @@ pub struct App {
     pub image_rows: Arc<crate::vision::RowsInFlight>,
     /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
     pub tool_memory: crate::anthropic::ToolMemory,
+    /// places for large request bodies (see `BigBody`)
+    big_bodies: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     eos_id: Option<u32>,
@@ -168,6 +170,7 @@ impl App {
             pressure: crate::pressure::PressureMonitor::with_thresholds(pressure_on, thresholds),
             image_rows,
             tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20),
+            big_bodies: Arc::new(tokio::sync::Semaphore::new(BIG_BODIES)),
             sessions: Mutex::new(SessionTable::new(max_sessions, max_tokens)),
             think_end_id,
             eos_id,
@@ -194,6 +197,15 @@ impl App {
             Ok(n) => format!("session table: {n} sessions saved to {}", path.display()),
             Err(e) => format!("session table: NOT saved: {e}"),
         }
+    }
+
+    /// A place for a body of `len` bytes, waited for if it is large; None for a small one.
+    pub(crate) async fn big_body(&self, len: usize) -> Option<BigBody> {
+        if len <= BIG_BODY_BYTES {
+            return None;
+        }
+        let place = self.big_bodies.clone().acquire_owned().await;
+        place.ok().map(|_place| BigBody { _place })
     }
 
     pub(crate) fn random_hex(&self, n: usize) -> String {
@@ -229,6 +241,31 @@ pub fn router(app: Arc<App>) -> Router {
 /// Bodies over `max` bytes are answered 413 before a handler runs.
 fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -> Router<S> {
     routes.layer(axum::extract::DefaultBodyLimit::max(max))
+}
+
+/// A request body above this is large: only `BIG_BODIES` of those are parsed and prepared at a time, the
+/// others wait with their bytes only. As `serde_json` values a body of small nested values takes about a
+/// hundred times its size.
+const BIG_BODY_BYTES: usize = 1 << 20;
+const BIG_BODIES: usize = 2;
+
+/// One of the `BIG_BODIES` places, held while a large body's parsed form is alive.
+pub(crate) struct BigBody {
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for BigBody {
+    /// glibc keeps the many small blocks of a freed request in the arena of the thread that parsed it.
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: malloc_trim takes an int-sized pad and may be called at any time, from any thread.
+            unsafe { malloc_trim(0) };
+        }
+    }
 }
 
 /// Read the HTTP request body bounded by `max_body_bytes` (HTTP 413) and `body_timeout` (HTTP 408).
@@ -1803,7 +1840,9 @@ pub(crate) struct Admitted {
 /// What every generating route does with an OpenAI-shaped request before it answers: video expanded,
 /// the prompt rendered, the image budget held, and the gate. `record` is what --dump-dir writes as the
 /// request (the client's own body when the route translated it), by default `req` itself.
-pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
+// `big` stands before the parsed request on purpose: parameters are dropped last first, so on an early return
+// the request is freed before the place is given back and `malloc_trim` runs.
+pub(crate) async fn admit(app: &Arc<App>, big: Option<BigBody>, mut req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
     let has_media = req.get("messages").and_then(Value::as_array).map_or(false, |ms| {
         ms.iter().any(|m| {
             m.get("content").and_then(Value::as_array).map_or(false, |parts| {
@@ -1824,7 +1863,13 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
     hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
     // The parsed request is only read again by --dump-dir's record.
-    let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
+    let req = if app.cfg.dump_dir.is_some() {
+        record.unwrap_or(req)
+    } else {
+        drop((req, record));
+        Value::Null
+    };
+    drop(big);
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
     // stream that has to wait starts at once and carries comments meanwhile, so that its client's
     // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
@@ -1865,6 +1910,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
         Ok(b) => b,
         Err(e) => return e.response(),
     };
+    let big = app.big_body(body.len()).await;
     let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
@@ -1872,7 +1918,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.
     drop(body);
-    let Admitted { p, req, pass, received_at } = match admit(&app, req, None, received_at).await {
+    let Admitted { p, req, pass, received_at } = match admit(&app, big, req, None, received_at).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
@@ -2880,6 +2926,60 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    /// An app with a byte-level tokenizer and no engine behind it, served on a loopback port.
+    async fn serve_without_engine() -> (Arc<App>, std::net::SocketAddr) {
+        let vocab: std::collections::HashMap<_, _> =
+            crate::tokenizer::bytes_to_unicode().into_iter().enumerate().map(|(id, c)| (c.to_string(), id)).collect();
+        let tok = Tokenizer::from_json(&json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": []}).to_string()).unwrap();
+        let app = App::new(cfg(), Arc::new(tok), EngineClient::start("/nonexistent/engine.sock".into()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let routes = router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(l, routes).await.unwrap() });
+        (app, addr)
+    }
+
+    /// POST `body` to `path`: the HTTP status.
+    async fn post_body(addr: std::net::SocketAddr, path: &str, body: Vec<u8>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(&body).await.unwrap();
+        let mut reply = Vec::new();
+        s.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8_lossy(&reply).split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_third_large_body_waits_for_one_of_two() {
+        let (app, addr) = serve_without_engine().await;
+        let wait = Duration::from_millis(500);
+        let large = vec![b' '; (1 << 20) + 1]; // not JSON: answered 400 as soon as it is parsed
+        for path in ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+            let one = app.big_body(large.len()).await;
+            let _two = app.big_body(large.len()).await;
+            let small = tokio::time::timeout(wait, post_body(addr, path, b"x".to_vec())).await;
+            assert_eq!(small.expect("a small body never waits"), 400, "{path}");
+            let mut third = tokio::spawn(post_body(addr, path, large.clone()));
+            assert!(tokio::time::timeout(wait, &mut third).await.is_err(), "{path}: a third large body was parsed beside two others");
+            drop(one);
+            assert_eq!(tokio::time::timeout(wait, third).await.expect("one place free: it goes on").unwrap(), 400, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_for_the_engine_holds_no_place() {
+        let (app, addr) = serve_without_engine().await;
+        let text = "a ".repeat(600 << 10); // over 1 MiB
+        let body = json!({"messages": [{"role": "user", "content": text}]}).to_string().into_bytes();
+        let waiting = tokio::spawn(post_body(addr, "/v1/chat/completions", body));
+        tokio::time::sleep(Duration::from_secs(5)).await; // parsed and prepared, now at the gate
+        assert!(!waiting.is_finished(), "with no engine the request waits at the gate");
+        assert_eq!(app.big_bodies.available_permits(), 2);
+        waiting.abort();
     }
 
     #[test]
