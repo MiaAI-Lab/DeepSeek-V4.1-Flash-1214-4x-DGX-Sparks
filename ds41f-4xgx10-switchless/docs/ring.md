@@ -593,8 +593,9 @@ host side uses the same synchronous copies as `DSGB10_RSCHECK`, which ran.
   socket. A rank that aborts where cores are written keeps its sockets open until the core is; the step
   watchdog is then what is left. A box that loses power or a cable sends nothing: a rank that writes to it
   leaves (3, no core) once its NIC's retries run out, naming that rank, and the others follow by their
-  sockets; an idle ring never notices (the watchdog is armed only inside a step). Launchers must still time
-  out and `pkill -x` the survivors (run4.sh does). `ring_test` prints
+  sockets. On an idle ring nothing writes to it: TCP keep-alive on the ring's sockets (10 s idle, then 4
+  probes 5 s apart) fails the neighbours' sockets after about 30 s, and they leave in the same way. Launchers
+  must still time out and `pkill -x` the survivors (run4.sh does). `ring_test` prints
   `describe()` and exits after 20–60 s when a collective hangs.
 - **A shared GPU slows every rank.** With another job on rank 2's GPU (the golden reference), the
   10 KB all-reduce took 34 µs instead of 12. The ring runs at the pace of its slowest box, so the
