@@ -75,7 +75,8 @@ else
   rank_count=four
 fi
 MOCK=${DSGB10_MOCK:-0}
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+# a connection that has gone silent ends after 30 s, so that a silent box does not hold up a stop
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
 KEEP=${KEEP:-5} LOG_MIB=${LOG_MIB:-64}
 READY_S=${READY_S:-600}           # rank 0 must be listening this long after it starts (it takes ~60 s)
 MAX_FAILS=${MAX_FAILS:-5}         # more failures than this within FAIL_WINDOW s: give up, stop everything
@@ -196,7 +197,7 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
   if [ "$MOCK" = 1 ] || [ "$BOXES" = 1 ]; then return 0; fi
   for w in "${WS[@]}"; do
     "${SSH[@]}" "$w" "mkdir -p $RH/bin $RH/logs" &&
-      scp -q -o BatchMode=yes -o ConnectTimeout=10 "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" &&
+      scp -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" &&
       "${SSH[@]}" "$w" "cat > $RH/bin/fleet.conf.new && mv -f $RH/bin/$NAME.new $RH/bin/$NAME && mv -f $RH/bin/fleet.conf.new $RH/bin/fleet.conf" < "$H/bin/fleet.conf" || {
       log "copying the binary to $w failed"
       return 1

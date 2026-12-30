@@ -8,7 +8,7 @@
 set -u
 D=${SVC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
 TOP=$(mktemp -d "${PL_DIR:-/tmp}/pl.XXXXXX") || exit 2  # short: Unix sockets
-CASES=(outage first_start crash_loop stop_waiting)
+CASES=(outage first_start crash_loop stop_waiting stop_silent preempt_silent)
 
 stand_ins() {  # $T: the case's directory
   mkdir -p "$T/shim" "$T/src/engine/server/tools" "$T/boxA" "$T/boxB" "$T/boxC" "$T/r0"
@@ -20,9 +20,24 @@ stand_ins() {  # $T: the case's directory
 
   cat > "$T/shim/ssh" <<'E'
 #!/bin/bash
-while [ "$1" = -o ]; do shift 2; done
+# A silent box (silent.<host>) takes the connection and answers nothing more: ssh then gives up after
+# ServerAliveInterval x ServerAliveCountMax, and without the option only after 20 minutes (Debian's ssh
+# under BatchMode: an interval of 300 s).
+interval=300 count=3
+while [ "$1" = -o ]; do
+  case $2 in
+    ServerAliveInterval=*) interval=${2#*=} ;;
+    ServerAliveCountMax=*) count=${2#*=} ;;
+  esac
+  shift 2
+done
 host=$1
 shift
+if [ -e "$PL_T/silent.$host" ]; then
+  echo $$ >> "$PL_T/silent.pids"
+  s=$((interval * (count + (interval == 300))))
+  exec sleep "$s" > /dev/null 2>&1
+fi
 if [ -e "$PL_T/down.$host" ]; then
   echo "ssh: connect to host $host port 22: No route to host" >&2
   exit 255
@@ -162,6 +177,30 @@ case_stop_waiting() {
   expect "waits" 20 says "waiting for rank 2 (boxB)"
   svc stop > /dev/null
   is stopped && ok "stop ends the wait" || bad "stop ends the wait"
+}
+
+case_stop_silent() {  # a box goes silent in the middle of a connection: stop must still end
+  svc start > /dev/null
+  expect "serves" 20 is serving
+  touch "$T/silent.boxB"
+  local t0=$SECONDS
+  svc stop > /dev/null 2>&1
+  is stopped && ok "stopped after $((SECONDS - t0)) s" || bad "stop ends: not stopped after $((SECONDS - t0)) s"
+  rm "$T/silent.boxB"
+  local p
+  for p in $(cat "$T/silent.pids" 2> /dev/null); do  # what still hangs, so that the supervisor can end
+    kill "$p" 2> /dev/null
+  done
+}
+
+case_preempt_silent() {  # the same when a preempted ring job's ranks are stopped (ringlock.sh)
+  touch "$T/silent.boxB"
+  local t0=$SECONDS rc
+  timeout 90 bash -c '. "$0"; RING_BOXES=(boxB); ring_stop_ranks' "$T/src/engine/server/ringlock.sh" > /dev/null 2>&1
+  rc=$?
+  [ "$rc" != 124 ] && ok "the ranks' stop ends after $((SECONDS - t0)) s" || bad "the ranks' stop ends: still waiting after $((SECONDS - t0)) s"
+  local p
+  for p in $(cat "$T/silent.pids" 2> /dev/null); do kill "$p" 2> /dev/null; done
 }
 
 run_case() {
