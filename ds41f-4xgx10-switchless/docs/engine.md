@@ -61,9 +61,10 @@ read batch. Startup ([main.cpp](../engine/server/main.cpp)), in order:
    rank makes a file of the smallest offer.
 7. A barrier, then the main thread pins itself to CPU 15, and each rank logs its free device memory,
    MemAvailable and resident size (again at `done` / `stopped`). A watchdog thread kills the process
-   when one step runs longer than `--step-timeout` seconds (a collective whose peer hangs, or went
-   without closing its sockets, spins forever; a peer whose process died closes them, and every rank
-   leaves the ring at once: [ring.md](ring.md), `check_peers`).
+   when one step runs longer than `--step-timeout` seconds (a collective whose peer hangs spins
+   forever; a peer whose process died closes its sockets, and every rank leaves the ring at once; one
+   whose box went without closing them is taken for gone after about 30 s of TCP keep-alive:
+   [ring.md](ring.md), `check_peers`).
 
 All four are ready about 43 s after start with the full model. A server at its defaults then has
 18.7–20.2 GiB of device memory free per rank (2026-10-12, after the model files' cache was dropped),
@@ -989,9 +990,10 @@ What it does:
 - **Failures.**
   - Rank 0 is the engine's health: it exits when a peer dies (at once, in a request or idle: the dead
     rank's sockets close and every rank leaves the ring, exit 3) or a step hangs (the step watchdog).
-  - A worker that goes without closing its sockets (its box loses power or a cable) would fail rank 0
-    only at the next request's watchdog, so the supervisor
-    checks ranks 1–3 every minute and stops rank 0 (SIGTERM; `kill -9` 30 s later) when one is gone.
+  - A worker that goes without closing its sockets (its box loses power or a cable) is noticed by the
+    ring's TCP keep-alive: after about 30 s its neighbours leave the ring, and rank 0 with them. The
+    supervisor also checks ranks 1–3 every minute and stops rank 0 (SIGTERM; `kill -9` 30 s later) when
+    one is gone.
   - Rank 0 must listen within 600 s of its start (`READY_S`).
   - The engine restarts, all four ranks, 10, 30, 60, 120, then every 300 s after a failure. A run that
     lasted 10 minutes resets the delay. The front-end restarts alone, after 2, 5, 10, 30, then every 60 s.
