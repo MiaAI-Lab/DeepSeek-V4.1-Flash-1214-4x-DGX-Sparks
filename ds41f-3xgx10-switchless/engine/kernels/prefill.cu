@@ -307,7 +307,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
     dsk::cp_async_commit();
   }
   load_sf(0);
-  for (int kt = 0; kt < KT; ++kt) {
+  auto gemm_step = [&](int kt) {
     uint32_t sfa[2][MI], sfb[2][NI];
 #pragma unroll
     for (int mi = 0; mi < MI; ++mi) sfa[0][mi] = sfa_n[mi], sfa[1][mi] = sfa_n[mi] >> 8;
@@ -343,6 +343,12 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
           mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[kb][mi],
                         sfb[kb][ni]);
     }
+  };
+  if constexpr (BM <= 64) {
+#pragma unroll STAGES
+    for (int kt = 0; kt < KT; ++kt) gemm_step(kt);
+  } else {
+    for (int kt = 0; kt < KT; ++kt) gemm_step(kt);
   }
   cp_async_wait<0>();
   __syncthreads();
@@ -819,7 +825,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
     if (s < KT) load_stage(s, s);
     dsk::cp_async_commit();
   }
-  for (int kt = 0; kt < KT; ++kt) {
+  auto g16_step = [&](int kt) {
     cp_async_wait<STAGES - 2>();
     __syncthreads();
     {
@@ -882,6 +888,12 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
         for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
           for (int j = 0; j < 4; ++j) acc[mi][ni][j] += part[mi][ni][j];
+  };
+  if constexpr (BM <= 64) {
+#pragma unroll STAGES
+    for (int kt = 0; kt < KT; ++kt) g16_step(kt);
+  } else {
+    for (int kt = 0; kt < KT; ++kt) g16_step(kt);
   }
   cp_async_wait<0>();
 
@@ -1473,7 +1485,8 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&w[u][i].x)[2 * h + blk];
-            const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+            uint32_t b0, b1;
+            e2m1x8_expand(word, b0, b1);
             const uint32_t sfb = (sw[u][i] >> (8 * (2 * h + blk))) & 0xFFu;
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
@@ -2267,7 +2280,20 @@ static bool get_l3_tmap(const void* ptr, int E, int T_per_e, int P_steps, uint32
   static EncodeFn encode_fn = []() -> EncodeFn {
     void* fp = nullptr;
     cudaDriverEntryPointQueryResult st{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &st) == cudaSuccess &&
+    int drv = 0;
+    unsigned int ver = 12000u;
+    if (cudaDriverGetVersion(&drv) == cudaSuccess && drv >= 12000) {
+      ver = static_cast<unsigned int>(drv);
+#if defined(CUDART_VERSION)
+      if (ver > static_cast<unsigned int>(CUDART_VERSION)) ver = static_cast<unsigned int>(CUDART_VERSION);
+#endif
+    }
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, ver, cudaEnableDefault, &st) == cudaSuccess &&
+        st == cudaDriverEntryPointSuccess)
+      return reinterpret_cast<EncodeFn>(fp);
+    if (ver != 12000u &&
+        cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000u, cudaEnableDefault, &st) ==
+            cudaSuccess &&
         st == cudaDriverEntryPointSuccess)
       return reinterpret_cast<EncodeFn>(fp);
     return nullptr;
@@ -2849,8 +2875,8 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
   __syncthreads();
 
   if (tid >= 384) {
-    // ---- 4 Producer Warps (128 threads) @ 48 regs (48*128 + 152*384 = 64512 <= 65536) ----
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 48;\n");
+    // ---- 4 Producer Warps (128 threads) @ 32 regs (32*128 + 160*384 = 65536 <= 65536) ----
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n");
     const int pt = tid - 384;
     const uint32_t smA0 = smem_addr(smA), smB10 = smem_addr(smB1), smB30 = smem_addr(smB3);
     const uint64_t pol_w = l2_policy((a.l2 & 1) && ecnt <= M_TILE);
@@ -2925,8 +2951,8 @@ __global__ __launch_bounds__(512, 1) void k_moe_up_96x192(MoePArgs a, const int4
     return;
   }
 
-  // ---- 12 Consumer Warps (384 threads) @ 152 regs ----
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n");
+  // ---- 12 Consumer Warps (384 threads) @ 160 regs ----
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n");
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int mw = warp / 6, nw = warp % 6;
   const int mt = min(3, max(0, (rows - mw * 48 + 15) >> 4));
