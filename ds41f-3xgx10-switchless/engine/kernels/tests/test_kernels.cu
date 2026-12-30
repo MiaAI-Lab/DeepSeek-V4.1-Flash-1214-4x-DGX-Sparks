@@ -546,7 +546,7 @@ static void test_norm_gemv() {
     auto* y2 = dev_alloc<__nv_bfloat16>((size_t)M8 * K);
     auto *q1 = dev_alloc<uint8_t>((size_t)M8 * K), *s1 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
     auto *q2 = dev_alloc<uint8_t>((size_t)M8 * K), *s2 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
-    for (int m : {8, 6, 1})
+    for (int m : {8, 7, 6, 5, 1})
       for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}}) {
         cfg.tiled = true;
         dsk::rmsnorm(dx, dw, m, K, 1e-20f, y1, q1, s1, 0, 32 * cfg.wn * cfg.wk);  // the fused call's sums
@@ -583,7 +583,7 @@ static void test_norm_gemv() {
     auto *q1 = dev_alloc<uint8_t>((size_t)M8 * K), *s1 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
     auto *q2 = dev_alloc<uint8_t>((size_t)M8 * K), *s2 = dev_alloc<uint8_t>((size_t)M8 * K / 32);
     float *l1 = dev_alloc<float>((size_t)M8 * E), *l2 = dev_alloc<float>((size_t)M8 * E);
-    for (int m : {8, 6, 1})
+    for (int m : {8, 7, 6, 5, 1})
       for (dsk::GemvCfg cfg : {dsk::GemvCfg{1, 1, 8}, dsk::GemvCfg{1, 1, 16}, dsk::GemvCfg{2, 1, 8}}) {
         dsk::rmsnorm(dx, dw, m, K, 1e-20f, y1, q1, s1, 0, 32 * cfg.wn * cfg.wk);
         dsk::gemv_bf16(y1, m, dgt, E, K, l1, nullptr, cfg, false, 0);

@@ -44,10 +44,10 @@ static_assert(kRanks != 3 || (kDepthOrd == 82 && kDepthCert == 83), "K3 partitio
 static_assert(kRanks != 4 || (kDepthOrd == 71 && kDepthCert == 72), "TP4 partition_bounds depth");
 static_assert(kRanks != 8 || (kDepthOrd == 59 && kDepthCert == 60), "TP8 partition_bounds depth");
 
-// Exhaustively verified sm_121a nonpositive binary32 expf envelope (eps = 2^-20, eta = 2^-126) holds on CUDA 13.0.
+// Exhaustively verified sm_121a nonpositive binary32 expf envelope (eps = 2^-20, eta = 2^-126) holds on CUDA 13.0 and 13.5.
 // On other toolkits, skip the fast-path partition_bounds certificate and escalate truncated rows to exact 192-bit recovery.
 #if defined(CUDART_VERSION)
-constexpr bool kVerifiedExpfToolkit = (CUDART_VERSION == 13000);
+constexpr bool kVerifiedExpfToolkit = (CUDART_VERSION == 13000 || CUDART_VERSION == 13050);
 #else
 constexpr bool kVerifiedExpfToolkit = false;
 #endif

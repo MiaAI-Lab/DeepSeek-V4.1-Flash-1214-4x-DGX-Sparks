@@ -1,8 +1,18 @@
 # The engine: C++20 + CUDA for GB10 (sm_121a) only.
 # Each line of work owns one subdirectory with its own CMakeLists.txt; it is picked up when present.
 cmake_minimum_required(VERSION 3.28)
-if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS /usr/local/cuda-13.0/bin/nvcc)
-  set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
+if(NOT DEFINED CMAKE_CUDA_COMPILER)
+  if(EXISTS /usr/local/cuda-13.5/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.5/bin/nvcc)
+  elseif(EXISTS /usr/local/cuda/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+  elseif(EXISTS /usr/local/cuda-13.0/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.0/bin/nvcc)
+  endif()
+endif()
+if(NOT DEFINED CUDAToolkit_ROOT AND DEFINED CMAKE_CUDA_COMPILER)
+  get_filename_component(_cuda_bin_dir "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+  get_filename_component(CUDAToolkit_ROOT "${_cuda_bin_dir}" DIRECTORY)
 endif()
 # Block-scaled MMA needs the arch-specific target: compute_121a/sm_121a (see docs/findings.md#tensor-cores).
 set(CMAKE_CUDA_ARCHITECTURES OFF)

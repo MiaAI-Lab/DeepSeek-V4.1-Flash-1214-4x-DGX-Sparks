@@ -206,6 +206,11 @@ bool unfused16() {
   return u;
 }
 
+bool unfused_r5() {
+  static const bool u = !getenv("DSGB10_UNFUSED_R5") || atoi(getenv("DSGB10_UNFUSED_R5")) != 0;
+  return u;
+}
+
 }  // namespace
 
 Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
@@ -930,12 +935,17 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
+  } else if ((R > dsk::kLowRows || (unfused_r5() && R >= 5)) &&
+             unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
+    const int q_nt = R <= dsk::kLowRows ? 32 * c8k.wn * c8k.wk : norm_nt(c8k, R);
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, q_nt);  // o: scratch for the bf16 copy
     if ((target_mt2() & 32) && R > dsk::kLowRows && R <= kDecodeRows)
       dsk::gemv_fp8_r16_mt2(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
-    else
-      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    else {
+      dsk::GemvCfg cq = c8k;
+      if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
+      dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
+    }
   } else {
     dsk::GemvCfg cq = c8k;
     if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
@@ -1079,8 +1089,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wsh) shared_side();
     dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
-  } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
-    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
+  } else if ((R > dsk::kLowRows || (unfused_r5() && R >= 5)) &&
+             unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
+    const int g_nt = R <= dsk::kLowRows ? 32 * cgate.wn * cgate.wk : norm_nt(cgate, R);
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, g_nt);
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
@@ -1696,9 +1708,11 @@ void Model::Impl::cert_head(int R) {
   const float* Bptr = fp4 ? cert.B4 : cert.B;
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   if (fp4)
-    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, vn, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, vn, kDim, cert.clog,
+                       R <= 8 ? dsk::GemvCfg{1, 1, 8} : dsk::GemvCfg{1, 2, 8}, st);
   else
-    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, vn, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, vn, kDim, cert.clog,
+                       R > 8 ? dsk::GemvCfg{1, 2, 8} : dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)Bptr, (const ops::StepIn*)in_d, R, v0, vn, cert.xn, cert.cand, cert.mask,
                cert.stats, cert.bscale);

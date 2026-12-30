@@ -82,15 +82,13 @@ struct PrefillMode {
     if (ab_wo) return {true, Projection::defer_all};
     return {true, ab_wob3 && sum4 ? Projection::defer_last : Projection::immediate};
   }
-};
-
-inline const PrefillMode& prefill_mode() {
-  static const PrefillMode mode = [] {
+  template <typename Lookup>
+  static PrefillMode from_env(Lookup lookup) {
     PrefillMode m;
-    auto flag = [](const char* key, bool& value) {
-      if (const char* v = std::getenv(key)) value = std::atoi(v) != 0;
+    auto flag = [&](const char* key, bool& value) {
+      if (const char* v = lookup(key)) value = std::atoi(v) != 0;
     };
-    if (const char* v = std::getenv("DSGB10_PF_TOA")) m.toa = std::atoi(v);
+    if (const char* v = lookup("DSGB10_PF_TOA")) m.toa = std::atoi(v);
     flag("DSGB10_PF_AB_FFN", m.split);
     flag("DSGB10_PF_W2_DMR", m.dmr);
     flag("DSGB10_PF_UP96", m.up96);
@@ -105,13 +103,19 @@ inline const PrefillMode& prefill_mode() {
     flag("DSGB10_PF_WPF_FUSE", m.wpf_fuse);
     flag("DSGB10_PF_WQB_OV", m.wqb_overlap);
     flag("DSGB10_PF_IDX_OVERLAP", m.idx_overlap);
+    // Level-2 cold==warm bit-equality requires BF16 wo_a unless explicitly overridden.
+    if (const char* rx = lookup("DSGB10_REUSE_EXACT"); rx && std::atoi(rx) >= 2) m.woa_fp8 = false;
     flag("DSGB10_PF_WOA_FP8", m.woa_fp8);
     flag("DSGB10_PF_WOA_PQ", m.woa_pq);
     flag("DSGB10_PF_LDSM_A", m.ldsm);
     flag("DSGB10_PF_SH_OVERLAP", m.sh_overlap);
     flag("DSGB10_PF_ENGRAM_DEDUP", m.engram_dedup);
     return m;
-  }();
+  }
+};
+
+inline const PrefillMode& prefill_mode() {
+  static const PrefillMode mode = PrefillMode::from_env([](const char* k) { return std::getenv(k); });
   return mode;
 }
 }  // namespace model

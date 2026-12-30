@@ -19,10 +19,14 @@
 #   ./start-tp3.sh stop [--forget]   Stop all 3 ranks (and optionally clear kept sessions)
 #   ./start-tp3.sh forget            Clear kept sessions while stopped
 set -euo pipefail
-case "${1:-}" in
-  help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
-  dry-run|--dry-run) export DRY_RUN=1; shift ;;
-esac
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    help|-h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    dry-run|--dry-run) export DRY_RUN=1; shift ;;
+    --install-cuda-13-5) export INSTALL_CUDA_135=1; shift ;;
+    *) break ;;
+  esac
+done
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 K3_DIR="$ROOT_DIR/ds41f-3xgx10-switchless"
@@ -95,14 +99,40 @@ ensure_k3_fleet_file() {
 }
 
 ensure_k3_built() {
+  ensure_cuda_135
   local bin="${DSGB10_BIN:-$K3_DIR/engine/build/server/dsgb10_rank}"
   local fbin="${DSGB10_FRONT_BIN:-$ENGINE_DIR/frontend/target/release/dsfront}"
-  if [[ "$REBUILD" == 1 || ! -x "$bin" ]]; then
-    log "Building TP=3 K3 engine (ds41f-3xgx10-switchless/engine/build)..."
-    cmake -S "$K3_DIR/engine" -B "$K3_DIR/engine/build" -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$K3_DIR/engine/build" -j"$(nproc)" --target dsgb10_rank dsw_convert dsw_verify dsw_patch
+  local cache="$K3_DIR/engine/build/CMakeCache.txt"
+  local cuda135_nvcc="${CUDA_135_NVCC:-/usr/local/cuda-13.5/bin/nvcc}"
+  local need_eng=0 need_front=0 clear_cmake_cache=0
+  if [[ "$REBUILD" == 1 || "${CUDA_135_JUST_INSTALLED:-0}" == 1 || ! -x "$bin" ]]; then
+    need_eng=1
+  elif [[ -n "$(find "$K3_DIR/engine" -maxdepth 3 -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.h' -o -name 'CMakeLists.txt' \) -newer "$bin" -print -quit 2>/dev/null)" ]]; then
+    need_eng=1
+  fi
+  if [[ -f "$cache" && -x "$cuda135_nvcc" ]] && ! grep -qs "^CMAKE_CUDA_COMPILER:FILEPATH=${cuda135_nvcc}$" "$cache"; then
+    need_eng=1
+    clear_cmake_cache=1
   fi
   if [[ "$REBUILD" == 1 || ! -x "$fbin" ]]; then
+    need_front=1
+  elif [[ -n "$(find "$ENGINE_DIR/frontend/src" "$ENGINE_DIR/frontend/Cargo.toml" -type f -newer "$fbin" -print -quit 2>/dev/null)" ]]; then
+    need_front=1
+  fi
+  if [[ "$need_eng" == 1 ]]; then
+    if [[ "$clear_cmake_cache" == 1 ]]; then
+      log "Switching K3 CMake CUDA compiler cache to CUDA 13.5..."
+      rm -rf "$K3_DIR/engine/build/CMakeCache.txt" "$K3_DIR/engine/build/CMakeFiles"
+    fi
+    local cmake_args=(-S "$K3_DIR/engine" -B "$K3_DIR/engine/build" -DCMAKE_BUILD_TYPE=Release)
+    if [[ -x "$cuda135_nvcc" ]]; then
+      cmake_args+=(-DCMAKE_CUDA_COMPILER="$cuda135_nvcc")
+    fi
+    log "Building TP=3 K3 engine (ds41f-3xgx10-switchless/engine/build)..."
+    cmake "${cmake_args[@]}"
+    cmake --build "$K3_DIR/engine/build" -j"$(nproc)" --target dsgb10_rank dsw_convert dsw_verify dsw_patch
+  fi
+  if [[ "$need_front" == 1 ]]; then
     log "Building shared Rust frontend (dsfront)..."
     cargo build --release --manifest-path "$ENGINE_DIR/frontend/Cargo.toml"
   fi

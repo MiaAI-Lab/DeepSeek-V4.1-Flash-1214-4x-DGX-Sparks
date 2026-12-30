@@ -65,4 +65,18 @@ int main() {
   second[2] = a;
   b[sizeof b - 2] = '1';
   CHECK(base.difference(srv::execution_contract(1, 42, second)));
+
+  // Issue #74 item 4: DSGB10_REUSE_EXACT>=2 defaults woa_fp8 off unless DSGB10_PF_WOA_FP8 overrides it.
+  CHECK(model::PrefillMode::from_env([](const char*) -> const char* { return nullptr; }).woa_fp8);
+  CHECK(model::PrefillMode::from_env([](const char* k) -> const char* {
+          return std::strcmp(k, "DSGB10_REUSE_EXACT") == 0 ? "1" : nullptr;
+        }).woa_fp8);
+  CHECK(!model::PrefillMode::from_env([](const char* k) -> const char* {
+           return std::strcmp(k, "DSGB10_REUSE_EXACT") == 0 ? "2" : nullptr;
+         }).woa_fp8);
+  CHECK(model::PrefillMode::from_env([](const char* k) -> const char* {
+          if (std::strcmp(k, "DSGB10_REUSE_EXACT") == 0) return "2";
+          if (std::strcmp(k, "DSGB10_PF_WOA_FP8") == 0) return "1";
+          return nullptr;
+        }).woa_fp8);
 }

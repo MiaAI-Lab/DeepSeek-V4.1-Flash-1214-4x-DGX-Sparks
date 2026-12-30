@@ -1,6 +1,7 @@
 // DSpark draft module: kernels and host side (dspark.h, README.md).
 #include <cstdio>
 #include <cstdlib>
+#include <cuda_fp8.h>
 #include "dspark/dspark.h"
 
 #include <string>
@@ -310,6 +311,24 @@ __device__ __forceinline__ int pick_top8(const Cand2* raw4, const Cand2& gc, con
   return best_id;
 }
 
+// Vectorized 2x e4m3 -> float2 via hardware cvt.rn.f16x2.e4m3x2 (exact for all finite e4m3 values).
+__device__ __forceinline__ float2 e4m3x2_to_f2(uint32_t v16) {
+  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v16, __NV_E4M3);
+  return __half22float2(*reinterpret_cast<__half2*>(&h));
+}
+__device__ __forceinline__ void decode_e4m3x8_scaled(uint32_t u0, uint32_t u1, float sc, float (&wf)[8]) {
+  const float2 a = e4m3x2_to_f2(u0 & 0xFFFFu), b = e4m3x2_to_f2(u0 >> 16);
+  const float2 c = e4m3x2_to_f2(u1 & 0xFFFFu), d = e4m3x2_to_f2(u1 >> 16);
+  wf[0] = __fmul_rn(a.x, sc);
+  wf[1] = __fmul_rn(a.y, sc);
+  wf[2] = __fmul_rn(b.x, sc);
+  wf[3] = __fmul_rn(b.y, sc);
+  wf[4] = __fmul_rn(c.x, sc);
+  wf[5] = __fmul_rn(c.y, sc);
+  wf[6] = __fmul_rn(d.x, sc);
+  wf[7] = __fmul_rn(d.y, sc);
+}
+
 template <bool F8, bool BATCH>
 __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, const Cand2* gcand, const Cand2* graw4,
                                                      const int* forced, const uint16_t* membed, const uint8_t* mhead,
@@ -367,10 +386,11 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
 #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
       const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
-      const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+      const uint32_t u0 = kc & 1 ? w[kc / 2].z : w[kc / 2].x, u1 = kc & 1 ? w[kc / 2].w : w[kc / 2].y;
+      float wf[8];
+      decode_e4m3x8_scaled(u0, u1, sc, wf);
 #pragma unroll
-      for (int i = 0; i < 8; ++i)
-        acc = fmaf(__fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc), e[kc * 32 + e0 + i], acc);
+      for (int i = 0; i < 8; ++i) acc = fmaf(wf[i], e[kc * 32 + e0 + i], acc);
     }
   } else {
 #pragma unroll
@@ -476,11 +496,9 @@ __global__ void __launch_bounds__(256) markov_batch_kernel(int j, int n_ents, co
 #pragma unroll
   for (int kc = 0; kc < 8; ++kc) {
     const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
-    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    const uint32_t u0 = kc & 1 ? w[kc / 2].z : w[kc / 2].x, u1 = kc & 1 ? w[kc / 2].w : w[kc / 2].y;
     float wf[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+    decode_e4m3x8_scaled(u0, u1, sc, wf);
     for (int q = 0; q < n_ents; ++q) {
       const float* eq = &e[q][kc * 32 + e0];
 #pragma unroll
@@ -590,11 +608,9 @@ __global__ void __launch_bounds__(256) markov_batch_fixed(int j, const int* ids,
 #pragma unroll
   for (int kc = 0; kc < 8; ++kc) {
     const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
-    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    const uint32_t u0 = kc & 1 ? w[kc / 2].z : w[kc / 2].x, u1 = kc & 1 ? w[kc / 2].w : w[kc / 2].y;
     float wf[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+    decode_e4m3x8_scaled(u0, u1, sc, wf);
 #pragma unroll
     for (int q = 0; q < Q; ++q) {
       const float* eq = &e[q][kc * 32 + e0];
@@ -734,10 +750,11 @@ __global__ void __launch_bounds__(256) markov_pkt_kernel(int j, const int* ids, 
 #pragma unroll
   for (int kc = 0; kc < 8; ++kc) {
     const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
-    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    const uint32_t u0 = kc & 1 ? w[kc / 2].z : w[kc / 2].x, u1 = kc & 1 ? w[kc / 2].w : w[kc / 2].y;
+    float wf[8];
+    decode_e4m3x8_scaled(u0, u1, sc, wf);
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-      acc = fmaf(__fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc), e[kc * 32 + e0 + i], acc);
+    for (int i = 0; i < 8; ++i) acc = fmaf(wf[i], e[kc * 32 + e0 + i], acc);
   }
   acc += __shfl_xor_sync(0xffffffffu, acc, 1);
   acc += __shfl_xor_sync(0xffffffffu, acc, 2);
@@ -820,11 +837,9 @@ __global__ void __launch_bounds__(256) markov_batch_pkt_fixed(int j, const int* 
 #pragma unroll
   for (int kc = 0; kc < 8; ++kc) {
     const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
-    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    const uint32_t u0 = kc & 1 ? w[kc / 2].z : w[kc / 2].x, u1 = kc & 1 ? w[kc / 2].w : w[kc / 2].y;
     float wf[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+    decode_e4m3x8_scaled(u0, u1, sc, wf);
 #pragma unroll
     for (int q = 0; q < Q; ++q) {
       const float* eq = &e[q][kc * 32 + e0];
@@ -1205,15 +1220,37 @@ __device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const C
   return __fadd_rn(lg_clean, res);
 }
 
+// Shared warp-parallel 2-layer MLP forward pass (s_raw -> s_x -> s_h -> s_out), bit-exact FP32 FMA order.
+__device__ __forceinline__ void cf_mlp_forward(int lane, const float* mu, const float* sd, const float* w1,
+                                               const float* b1, const float* w2, const float* b2, const float* s_raw,
+                                               float* s_x, float* s_h, float* s_out) {
+  if (lane < kCfIn) s_x[lane] = __fdiv_rn(__fsub_rn(s_raw[lane], __ldg(mu + lane)), __ldg(sd + lane));
+  __syncwarp();
+  for (int k = lane; k < kCfHid; k += 32) {
+    float h = __ldg(b1 + k);
+#pragma unroll
+    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(__ldg(w1 + k * kCfIn + i), s_x[i], h);
+    s_h[k] = fmaxf(h, 0.f);
+  }
+  __syncwarp();
+  if (lane < kCfD) {
+    float o = __ldg(b2 + lane);
+    for (int k = 0; k < kCfHid; ++k) o = __fmaf_rn(__ldg(w2 + lane * kCfHid + k), s_h[k], o);
+    s_out[lane] = o;
+  }
+  __syncwarp();
+}
+
 // Every rank's records (gathered in rank order) and the shipped confidence logits -> the MLP's logits in conf[0..4] and
-// their survival in conf[8..12]. One thread, a fixed order of fp32 operations: the same bits on every rank.
-__global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gcand, const int* ids, float* conf,
-                              int dbg, float* rawout, float tail_a, float tail_b, const NoiseSamp* nz,
-                              const NoiseSamp* samp, const int* start, int gumbel_mlp_on, CoupleTd ctd, float ca,
-                              float cb, CfRes res) {
+// their survival in conf[8..12]. Warp-parallel across 32 lanes with the exact same per-output fp32 reduction order.
+__global__ void __launch_bounds__(32) cf_mlp_kernel(const float* grec, const float* w, const Cand2* gcand, const int* ids,
+                                                    float* conf, int dbg, float* rawout, float tail_a, float tail_b,
+                                                    const NoiseSamp* nz, const NoiseSamp* samp, const int* start,
+                                                    int gumbel_mlp_on, CoupleTd ctd, float ca, float cb, CfRes res) {
+  __shared__ float s_raw[kCfIn], s_x[kCfIn], s_h[kCfHid], s_out[kCfD], s_c[kDraft], s_M[kCfD], s_lg[kCfD];
   pdl_trigger();
   pdl_wait();
-  if (threadIdx.x) return;
+  const int lane = threadIdx.x;
   // couple (DSGB10_GCOUPLE_CF / DSGB10_CF_RES): a coupled session's gate logits
   bool cpl = false;
   float temp = 0.f;
@@ -1226,37 +1263,34 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gc
   const int nd_mlp = nd < kCfD ? nd : kCfD;
   const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
               *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
-  float x[kCfIn], raw[kCfIn], c[kDraft], M_arr[kCfD];
-  for (int i = 0; i < kCfIn; ++i) raw[i] = mu[i];  // mean-impute missing depth features when nd < kCfD
-  for (int j = 0; j < kCfD; ++j) c[j] = 0.f, M_arr[j] = 0.f;
-  for (int j = kCfD; j < nd; ++j) c[j] = conf[j];
-  for (int j = 0; j < nd_mlp; ++j) {
+  if (lane < kCfIn) s_raw[lane] = __ldg(mu + lane);  // mean-impute missing depth features when nd < kCfD
+  if (lane < kCfD) s_c[lane] = 0.f, s_M[lane] = 0.f;
+  if (lane >= kCfD && lane < nd) s_c[lane] = conf[lane];
+  __syncwarp();
+  if (lane < nd_mlp) {
+    const int j = lane;
     auto rec = [&](int r) { return grec + (r * nd + j) * 4; };
     float M = -INFINITY;
     for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r)[0]);
     float S2 = -INFINITY, s = 0.f;
     bool skipped = false;
     for (int r = 0; r < kRanks; ++r) {
-      const float a = rec(r)[0];
-      if (a == M && !skipped) skipped = true;
-      else S2 = fmaxf(S2, a);
+      const float rv = rec(r)[0];
+      if (rv == M && !skipped) skipped = true;
+      else S2 = fmaxf(S2, rv);
       S2 = fmaxf(S2, rec(r)[1]);
-      s = __fmaf_rn(rec(r)[2], expf(a - M), s);
+      s = __fmaf_rn(rec(r)[2], expf(rv - M), s);
     }
-    M_arr[j] = M;
-    c[j] = conf[j];
-    raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(s);
+    const float cj = conf[j];
+    s_M[j] = M;
+    s_c[j] = cj;
+    s_raw[j] = cj;
+    s_raw[kCfD + j] = M - S2;
+    s_raw[2 * kCfD + j] = -logf(s);
   }
-  for (int i = 0; i < kCfIn; ++i) rawout[i] = raw[i];
-  for (int i = 0; i < kCfIn; ++i) x[i] = __fdiv_rn(__fsub_rn(raw[i], mu[i]), sd[i]);
-  float out[kCfD];
-  for (int j = 0; j < kCfD; ++j) out[j] = b2[j];
-  for (int k = 0; k < kCfHid; ++k) {
-    float h = b1[k];
-    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(w1[k * kCfIn + i], x[i], h);
-    h = fmaxf(h, 0.f);
-    for (int j = 0; j < kCfD; ++j) out[j] = __fmaf_rn(w2[j * kCfHid + k], h, out[j]);
-  }
+  __syncwarp();
+  if (lane < kCfIn) rawout[lane] = s_raw[lane];
+  cf_mlp_forward(lane, mu, sd, w1, b1, w2, b2, s_raw, s_x, s_h, s_out);
   bool use_gmlp = false;
   NoiseSamp gsp{};
   int st_pos = 0;
@@ -1268,41 +1302,53 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gc
       st_pos = start[0];
     }
   }
-  float p = 1.f, prev_gap = 0.f, prev_nm = 0.f;
-  for (int j = 0; j < nd_mlp; ++j) {
-    const float lg_clean = __fmaf_rn(a[j], c[j], out[j]);
+  if (lane < nd_mlp) {
+    const int j = lane;
+    const float lg_clean = __fmaf_rn(__ldg(a + j), s_c[j], s_out[j]);
     const Cand2 gc = gcand[j];
     const float gm = gc.v1 - gc.v2;
-    const float gap = M_arr[j] - gc.v1;
+    const float gap = s_M[j] - gc.v1;
     rawout[15 + j] = lg_clean;
     rawout[20 + j] = gm;
     rawout[25 + j] = gap;
     float lg = lg_clean;
     if (cpl) {
-      if (res.on) lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
-      else lg = __fmaf_rn(ca, lg, cb);
+      if (res.on) {
+        const float prev_gap = j > 0 ? (s_M[j - 1] - gcand[j - 1].v1) : 0.f;
+        lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
+      } else {
+        lg = __fmaf_rn(ca, lg, cb);
+      }
     } else if (use_gmlp) {
       const int d_tok = ids[1 + j];
+      const float prev_nm = j > 0 ? ((ids[j] == gcand[j - 1].id1) ? 0.f : 1.f) : 0.f;
       const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
-      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
-      prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, s_raw[kCfD + j], s_raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j,
+                            W);
     }
-    prev_gap = gap;
-    p *= 1.f / (1.f + expf(-lg));
-    if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
-    else conf[8 + j] = raw[dbg * kCfD + j];
+    s_lg[j] = lg;
   }
-  rawout[30] = cpl ? temp : 0.f;
-  rawout[31] = 0.f;
-  // blk7: the drafts past the MLP's depths: the shipped confidence logit, scaled (DSGB10_CF_TAIL=A,B: A c + B)
-  for (int j = kCfD; j < nd; ++j) {
-    float lg = __fmaf_rn(tail_a, c[j], tail_b);
-    if (cpl) lg = __fmaf_rn(ca, lg, cb);
-    p *= 1.f / (1.f + expf(-lg));
-    if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
-    else conf[8 + j] = 0.f;
+  __syncwarp();
+  if (lane == 0) {
+    float p = 1.f;
+    for (int j = 0; j < nd_mlp; ++j) {
+      const float lg = s_lg[j];
+      p *= 1.f / (1.f + expf(-lg));
+      if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
+      else conf[8 + j] = s_raw[dbg * kCfD + j];
+    }
+    rawout[30] = cpl ? temp : 0.f;
+    rawout[31] = 0.f;
+    // blk7: the drafts past the MLP's depths: the shipped confidence logit, scaled (DSGB10_CF_TAIL=A,B: A c + B)
+    for (int j = kCfD; j < nd; ++j) {
+      float lg = __fmaf_rn(tail_a, s_c[j], tail_b);
+      if (cpl) lg = __fmaf_rn(ca, lg, cb);
+      p *= 1.f / (1.f + expf(-lg));
+      if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
+      else conf[8 + j] = 0.f;
+    }
+    for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
   }
-  for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
 }
 
 // Batch confidence MLP scan: block (j, q) reduces entry q's depth j biased logits bdl[q * g_ndb + j] in one pass.
@@ -1347,13 +1393,16 @@ __global__ void __launch_bounds__(1024) cf_scan_batch_kernel(const float* dl, in
 }
 
 // Batch confidence MLP evaluation: block q evaluates the MLP for entry ent[q] into bconf + 16 * ent[q].
-__global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* w, const Cand2* bgcand,
-                                    const int* bids, float* bconf, const int* ent, float tail_a, float tail_b,
-                                    const NoiseSamp* nz, const NoiseSamp* samp, const int* start, int gumbel_mlp_on,
-                                    CoupleTd ctd, float ca, float cb, CfRes res) {
+__global__ void __launch_bounds__(32) cf_mlp_batch_kernel(const float* grec, int n_ents, const float* w,
+                                                          const Cand2* bgcand, const int* bids, float* bconf,
+                                                          const int* ent, float tail_a, float tail_b,
+                                                          const NoiseSamp* nz, const NoiseSamp* samp, const int* start,
+                                                          int gumbel_mlp_on, CoupleTd ctd, float ca, float cb,
+                                                          CfRes res) {
+  __shared__ float s_raw[kCfIn], s_x[kCfIn], s_h[kCfHid], s_out[kCfD], s_c[kDraft], s_M[kCfD], s_lg[kCfD];
   pdl_trigger();
   pdl_wait();
-  if (threadIdx.x) return;
+  const int lane = threadIdx.x;
   const int q = blockIdx.x, e = ent[q], nd = g_ndb;
   float* conf = bconf + 16 * e;
   bool cpl = false;
@@ -1366,36 +1415,33 @@ __global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* 
   const int nd_mlp = nd < kCfD ? nd : kCfD;
   const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
               *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
-  float x[kCfIn], raw[kCfIn], c[kDraft], M_arr[kCfD];
-  for (int i = 0; i < kCfIn; ++i) raw[i] = mu[i];  // mean-impute missing depth features when nd < kCfD
-  for (int j = 0; j < kCfD; ++j) c[j] = 0.f, M_arr[j] = 0.f;
-  for (int j = kCfD; j < nd; ++j) c[j] = conf[j];
-  for (int j = 0; j < nd_mlp; ++j) {
+  if (lane < kCfIn) s_raw[lane] = __ldg(mu + lane);  // mean-impute missing depth features when nd < kCfD
+  if (lane < kCfD) s_c[lane] = 0.f, s_M[lane] = 0.f;
+  if (lane >= kCfD && lane < nd) s_c[lane] = conf[lane];
+  __syncwarp();
+  if (lane < nd_mlp) {
+    const int j = lane;
     auto rec = [&](int r) { return grec + ((r * n_ents + q) * nd + j) * 4; };
     float M = -INFINITY;
     for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r)[0]);
     float S2 = -INFINITY, s = 0.f;
     bool skipped = false;
     for (int r = 0; r < kRanks; ++r) {
-      const float a = rec(r)[0];
-      if (a == M && !skipped) skipped = true;
-      else S2 = fmaxf(S2, a);
+      const float rv = rec(r)[0];
+      if (rv == M && !skipped) skipped = true;
+      else S2 = fmaxf(S2, rv);
       S2 = fmaxf(S2, rec(r)[1]);
-      s = __fmaf_rn(rec(r)[2], expf(a - M), s);
+      s = __fmaf_rn(rec(r)[2], expf(rv - M), s);
     }
-    M_arr[j] = M;
-    c[j] = conf[j];
-    raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(s);
+    const float cj = conf[j];
+    s_M[j] = M;
+    s_c[j] = cj;
+    s_raw[j] = cj;
+    s_raw[kCfD + j] = M - S2;
+    s_raw[2 * kCfD + j] = -logf(s);
   }
-  for (int i = 0; i < kCfIn; ++i) x[i] = __fdiv_rn(__fsub_rn(raw[i], mu[i]), sd[i]);
-  float out[kCfD];
-  for (int j = 0; j < kCfD; ++j) out[j] = b2[j];
-  for (int k = 0; k < kCfHid; ++k) {
-    float h = b1[k];
-    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(w1[k * kCfIn + i], x[i], h);
-    h = fmaxf(h, 0.f);
-    for (int j = 0; j < kCfD; ++j) out[j] = __fmaf_rn(w2[j * kCfHid + k], h, out[j]);
-  }
+  __syncwarp();
+  cf_mlp_forward(lane, mu, sd, w1, b1, w2, b2, s_raw, s_x, s_h, s_out);
   bool use_gmlp = false;
   NoiseSamp gsp{};
   int st_pos = 0;
@@ -1408,33 +1454,45 @@ __global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* 
     }
   }
   const int* eids = bids + 8 * e;
-  float p = 1.f, prev_gap = 0.f, prev_nm = 0.f;
-  for (int j = 0; j < nd_mlp; ++j) {
-    const float lg_clean = __fmaf_rn(a[j], c[j], out[j]);
+  if (lane < nd_mlp) {
+    const int j = lane;
+    const float lg_clean = __fmaf_rn(__ldg(a + j), s_c[j], s_out[j]);
     const Cand2 gc = bgcand[j * kCandStride + q];
     const float gm = gc.v1 - gc.v2;
-    const float gap = M_arr[j] - gc.v1;
+    const float gap = s_M[j] - gc.v1;
     float lg = lg_clean;
     if (cpl) {
-      if (res.on) lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
-      else lg = __fmaf_rn(ca, lg, cb);
+      if (res.on) {
+        const float prev_gap = j > 0 ? (s_M[j - 1] - bgcand[(j - 1) * kCandStride + q].v1) : 0.f;
+        lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
+      } else {
+        lg = __fmaf_rn(ca, lg, cb);
+      }
     } else if (use_gmlp) {
       const int d_tok = eids[1 + j];
+      const float prev_nm = j > 0 ? ((eids[j] == bgcand[(j - 1) * kCandStride + q].id1) ? 0.f : 1.f) : 0.f;
       const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
-      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
-      prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, s_raw[kCfD + j], s_raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j,
+                            W);
     }
-    prev_gap = gap;
-    p *= 1.f / (1.f + expf(-lg));
-    conf[j] = lg, conf[8 + j] = p;
+    s_lg[j] = lg;
   }
-  for (int j = kCfD; j < nd; ++j) {
-    float lg = __fmaf_rn(tail_a, c[j], tail_b);
-    if (cpl) lg = __fmaf_rn(ca, lg, cb);
-    p *= 1.f / (1.f + expf(-lg));
-    conf[j] = lg, conf[8 + j] = p;
+  __syncwarp();
+  if (lane == 0) {
+    float p = 1.f;
+    for (int j = 0; j < nd_mlp; ++j) {
+      const float lg = s_lg[j];
+      p *= 1.f / (1.f + expf(-lg));
+      conf[j] = lg, conf[8 + j] = p;
+    }
+    for (int j = kCfD; j < nd; ++j) {
+      float lg = __fmaf_rn(tail_a, s_c[j], tail_b);
+      if (cpl) lg = __fmaf_rn(ca, lg, cb);
+      p *= 1.f / (1.f + expf(-lg));
+      conf[j] = lg, conf[8 + j] = p;
+    }
+    for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
   }
-  for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
 }
 
 // ---- STAND-IN collectives -----------------------------------------------------------------------------------
@@ -2166,8 +2224,8 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   attn::hc_pre(b.xa, b.pre, nd, w_.norm, b.hxn, b.hx, s, true);
   tap(taps.head_x, b.hx, rows_bytes, s);
   tap(taps.head_xn, b.hxn, rows_bytes, s);
-  if (w_.head4)  // ch8's wk: the FP8 kernel's sums, on the MXFP4 values
-    dsk::gemv_fp4w_f32(bf(b.hxn), nd, w_.head4, w_.head4_s, vrows_, kDim, b.logits, ch8, s);
+  if (w_.head4)  // ch8's wk=8: exact same FP32 sum order as the FP8 kernel, 2x occupancy via mt=1 wn=1
+    dsk::gemv_fp4w_f32(bf(b.hxn), nd, w_.head4, w_.head4_s, vrows_, kDim, b.logits, dsk::GemvCfg{1, 1, 8}, s);
   else if (w_.head8)
     dsk::gemv_fp8w_f32(bf(b.hxn), nd, w_.head8, w_.head8_s, vrows_, kDim, b.logits, ch8, s);
   else if (w_.head_coded)
@@ -2428,8 +2486,9 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   if (use4) {
     for (int r0 = 0; r0 < R; r0 += 32) {
       const int m = std::min(32, R - r0);
+      const dsk::GemvCfg c4 = m <= 8 ? dsk::GemvCfg{1, 1, 8} : m <= 16 ? dsk::GemvCfg{1, 2, 8} : ch8;
       dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)r0 * kDim, m, w_.head4, w_.head4_s, vrows_, kDim,
-                         b.blogits + (size_t)r0 * vrows_, ch8, s);
+                         b.blogits + (size_t)r0 * vrows_, c4, s);
     }
   } else if (w_.head8 && R > brows && vrows_ == vocab_n(rank_)) {
     // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
@@ -2439,7 +2498,9 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
       const int m = std::min(brows, R - r0);
       const __nv_bfloat16* hx = bf(b.bhxn) + (size_t)r0 * kDim;
       float* lo = b.blogits + (size_t)r0 * vrows_;
-      if (w_.head8) dsk::gemv_fp8w_f32(hx, m, w_.head8, w_.head8_s, vrows_, kDim, lo, ch8, s);
+      if (w_.head8)
+        dsk::gemv_fp8w_f32(hx, m, w_.head8, w_.head8_s, vrows_, kDim, lo,
+                           m > 8 ? dsk::GemvCfg{1, 2, 8} : ch8, s);
       else if (w_.head_coded) dsk::gemv_bf16x(hx, m, w_.head_coded, vrows_, kDim, lo, nullptr, ch, s);
       else dsk::gemv_bf16(hx, m, w_.head, vrows_, kDim, lo, nullptr, ch, false, s);
     }
