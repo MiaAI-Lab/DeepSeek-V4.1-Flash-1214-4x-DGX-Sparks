@@ -680,6 +680,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
         Err(e) => return fail(e),
     };
     let peer = peer.ip().to_canonical();
+    let big = app.big_body(body.len()).await;
     let (req, chat) = match read_request(&app, peer, &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
@@ -696,7 +697,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
             return fail(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not allocate message ID"));
         }
     };
-    let a = match admit(&app, chat, Some(req), received_at).await {
+    let a = match admit(&app, big, chat, Some(req), received_at).await {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
@@ -733,6 +734,7 @@ pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): Connec
         Ok(b) => b,
         Err(e) => return fail(e),
     };
+    let _big = app.big_body(body.len()).await;
     let (_, mut chat) = match read_request(&app, peer.ip().to_canonical(), &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
