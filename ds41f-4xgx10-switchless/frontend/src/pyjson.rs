@@ -106,8 +106,17 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn num(text: &str) -> Value {
-        Value::Number(Number::from_string_unchecked(text.to_string()))
+    /// `text` is a JSON number literal, or one of Python's three constants, which a serde_json `Number`
+    /// cannot hold: they are kept as literals that no number is written as, and `number_repr` turns
+    /// them back. The two infinities are what Python too reads those literals as.
+    fn num(text: &str) -> Option<Value> {
+        let literal = match text {
+            "NaN" => NAN,
+            "Infinity" => "1e999",
+            "-Infinity" => "-1e999",
+            _ => text,
+        };
+        literal.parse::<Number>().ok().map(Value::Number)
     }
 
     fn value(&mut self) -> Option<Value> {
@@ -181,9 +190,9 @@ impl<'a> Loader<'a> {
             b'n' if self.lit("null") => Value::Null,
             b't' if self.lit("true") => Value::Bool(true),
             b'f' if self.lit("false") => Value::Bool(false),
-            b'N' if self.lit("NaN") => Self::num("NaN"),
-            b'I' if self.lit("Infinity") => Self::num("Infinity"),
-            b'-' if self.lit("-Infinity") => Self::num("-Infinity"),
+            b'N' if self.lit("NaN") => Self::num("NaN")?,
+            b'I' if self.lit("Infinity") => Self::num("Infinity")?,
+            b'-' if self.lit("-Infinity") => Self::num("-Infinity")?,
             b'-' | b'0'..=b'9' => {
                 // -?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?
                 let start = self.i;
@@ -218,7 +227,7 @@ impl<'a> Loader<'a> {
                         self.i = save;
                     }
                 }
-                Self::num(&self.s[start..self.i])
+                Self::num(&self.s[start..self.i])?
             }
             _ => return None,
         };
@@ -283,11 +292,14 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// How `loads` keeps `NaN`.
+const NAN: &str = "-0.0e-999999999";
+
 /// The text Python writes for a JSON number it read: ints verbatim (`-0` becomes `0`), floats via repr.
 pub fn number_repr(n: &Number) -> String {
     let s = n.to_string();
-    if matches!(s.as_str(), "NaN" | "Infinity" | "-Infinity") {
-        return s;
+    if s == NAN {
+        return "NaN".to_string();
     }
     if is_int_literal(&s) {
         let neg = s.starts_with('-');
@@ -377,7 +389,7 @@ pub fn truthy(v: Option<&Value>) -> bool {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => {
             let s = n.to_string();
-            s.parse::<f64>().map(|f| f != 0.0).unwrap_or(true)
+            s == NAN || s.parse::<f64>().map(|f| f != 0.0).unwrap_or(true)
         }
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
@@ -415,6 +427,19 @@ mod tests {
         for bad in ["", "01", "1.", "[1,]", "{\"a\":1,}", "\"\\ud800\"", "\"a\nb\"", "-NaN", "nan", "1 2", "\u{feff}1"] {
             assert!(loads(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn non_numbers_read_back_like_python() {
+        let v = loads("[NaN, Infinity, -Infinity, 1e999, -0]").unwrap();
+        assert_eq!(dumps(&v), "[NaN, Infinity, -Infinity, Infinity, 0]");
+        assert_eq!(py_str(&v), "[NaN, Infinity, -Infinity, Infinity, 0]");
+        for i in 0..4 {
+            assert!(truthy(v.get(i)), "element {i}: Python holds NaN and the infinities to be true");
+        }
+        assert!(!truthy(v.get(4)));
+        let n = loads("[12345678901234567890123, 1E2, 2.50]").unwrap();
+        assert_eq!(dumps(&n), "[12345678901234567890123, 100.0, 2.5]");
     }
 
     #[test]

@@ -2882,6 +2882,20 @@ pub(crate) mod tests {
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
     }
 
+    /// RUSTSEC-2026-0650: below serde_json 1.0.157 these nested "RawValue" strings go past the parser's
+    /// depth limit, and a body of this shape ends the process with a stack overflow.
+    #[test]
+    fn a_body_of_nested_raw_value_keys_does_not_overflow_the_stack() {
+        let mut body = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{body}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        // on a stack the size of a tokio worker's; whether it parses or is refused does not matter
+        let parsed = std::thread::Builder::new().stack_size(2 << 20).spawn(move || serde_json::from_slice::<Value>(body.as_bytes()).is_ok());
+        parsed.unwrap().join().unwrap();
+    }
+
     #[test]
     fn tool_payload_preserves_nested_function_namespace() {
         let t = json!({
