@@ -82,8 +82,22 @@ impl RowsHeld {
         *self.rows.lock().unwrap()
     }
 
-    /// Hold `rows` from now on, when that is less than what is held (it never grows: growing could
-    /// pass the limit).
+    /// Reacquire capacity before encoding an evicted prefix, without releasing the suffix.
+    pub(crate) fn grow_to(&self, rows: usize) -> Result<(), usize> {
+        let mut mine = self.rows.lock().unwrap();
+        if rows > *mine {
+            let mut held = self.budget.held.lock().unwrap();
+            let extra = rows - *mine;
+            if extra > self.budget.max - *held {
+                return Err(*held);
+            }
+            *held += extra;
+            *mine = rows;
+        }
+        Ok(())
+    }
+
+    /// Give back unused capacity once the encoder reports the actual row count.
     pub fn shrink_to(&self, rows: usize) {
         let mut mine = self.rows.lock().unwrap();
         if rows < *mine {
@@ -605,6 +619,28 @@ pub(crate) mod tests {
     }
 
     const T: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn competing_retries_keep_their_suffix_and_release_on_drop() {
+        let budget = RowsInFlight::new(10);
+        let a = budget.reserve(2).unwrap();
+        let b = budget.reserve(2).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let attempt = |lease: &RowsHeld| {
+                barrier.wait();
+                lease.grow_to(8)
+            };
+            let first = &a;
+            let other = s.spawn(move || attempt(first));
+            let local = attempt(&b);
+            assert_ne!(local.is_ok(), other.join().unwrap().is_ok());
+        });
+        assert_eq!(budget.in_flight(), 10);
+        assert_eq!(a.rows() + b.rows(), 10);
+        drop((a, b));
+        assert_eq!(budget.in_flight(), 0);
+    }
 
     #[test]
     fn rows_in_flight() {

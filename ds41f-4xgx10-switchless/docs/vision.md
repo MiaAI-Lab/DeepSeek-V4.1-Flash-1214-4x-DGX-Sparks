@@ -140,13 +140,15 @@ of one request (the two measurements above, taken before the front-end's copies 
 halved; expect less), times the image requests in flight.
 
 Image requests in flight are limited together as well: `--max-image-rows-in-flight N` (80,000: two
-requests at the default cap; not below `--max-image-rows`). A request with images takes its share
-before anything is done for it: first the most its images can take (1,100 rows each, at most the
-request cap), then, once the encoder has answered, what they do take; it gives the share back when it
-ends, however it ends. A request that does not fit is answered at once with 429, `Retry-After: 5` and
-a message that says how much is held; it is not queued, because a queued request is its body held in
-memory while it waits (inline images are megabytes), and OpenAI-style clients retry a 429 after
-`Retry-After` by themselves. A clip's frames count like images (they are image parts by then; the
+requests at the default cap; not below `--max-image-rows`). Cached prefix rows still count toward
+the request cap. Only images to be encoded count against the in-flight budget: first up to 1,100
+rows each, capped by the remaining request budget, then the actual rows until the request ends.
+If the prefix is evicted, the request must obtain capacity again before re-encoding it.
+A fully cached request can hold a large body but no rows, so sparse mode also limits image
+requests to 16 at a time (one default TP3/TP4 slot wave, independent of engine slot overrides).
+Admission refuses excess work with 429 and `Retry-After: 5` instead of queuing more bodies.
+If a stream has already started, a retry refusal is reported as a stream error instead.
+A clip's frames count like images (they are image parts by then; the
 decoding before that is one clip at a time in the encoder). Text requests are never counted, delayed or refused by this limit. What it
 does not bound: the bodies of requests while they are being received and parsed, which is what
 `--max-body-mb` is for.

@@ -131,6 +131,9 @@ pub struct App {
     pub pressure: crate::pressure::PressureMonitor,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
+    // A cached request can hold a full body but zero rows. Bound probes and queued
+    // sparse bodies to one default TP3/TP4 slot wave, independent of the row budget.
+    sparse_slots: Arc<tokio::sync::Semaphore>,
     /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
     pub tool_memory: crate::anthropic::ToolMemory,
     sessions: Mutex<SessionTable>,
@@ -167,6 +170,7 @@ impl App {
             gate,
             pressure: crate::pressure::PressureMonitor::with_thresholds(pressure_on, thresholds),
             image_rows,
+            sparse_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20),
             sessions: Mutex::new(SessionTable::new(max_sessions, max_tokens)),
             think_end_id,
@@ -284,6 +288,19 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
+    fn busy_images() -> Self {
+        Self { retry_after: Some(IMAGE_RETRY_AFTER_S), ..Self::new(
+            StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "too much image work in flight; retry shortly") }
+    }
+
+    fn engine(message: String) -> Self {
+        if message.starts_with("numerical_corruption") {
+            Self::new(StatusCode::SERVICE_UNAVAILABLE, "numerical_error", message)
+        } else {
+            Self::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", message)
+        }
+    }
+
     pub(crate) fn new(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
         ApiError { status, kind: kind.to_string(), message: message.into(), retry_after: None }
     }
@@ -361,10 +378,13 @@ pub(crate) fn hold_image_rows_or(cfg: &ServerConfig, budget: &Arc<crate::vision:
     if p.images.is_empty() {
         return Ok(());
     }
-    let rows = crate::vision::rows_estimate(p.images.len(), cfg.max_image_rows);
+    let (skipped, prefix) = p.hit.as_ref().map_or((0, 0), |h| {
+        (h.rows.len(), h.rows.iter().map(|&r| r as usize).sum::<usize>())
+    });
+    let rows = crate::vision::rows_estimate(p.images.len() - skipped, cfg.max_image_rows.saturating_sub(prefix));
     match budget.reserve(rows) {
         Ok(held) => {
-            p.rows_held = Some(held);
+            p.rows_held = Some(Arc::new(held));
             Ok(())
         }
         Err(in_flight) => {
@@ -521,10 +541,13 @@ pub struct Prepared {
     pub stop_ids: Vec<u32>,
     pub ignore_eos: bool,
     /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
-    pub images: Vec<Value>,
+    pub images: Arc<[Value]>,
+    hit: Option<crate::session::ImagePrefixHit>,
+    fingerprints: Vec<Option<[u8; 32]>>,
+    sparse_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// vision: this request's share of the image rows in flight (`hold_image_rows`), given back when
     /// the request ends, however it ends; None for text
-    pub rows_held: Option<crate::vision::RowsHeld>,
+    pub rows_held: Option<Arc<crate::vision::RowsHeld>>,
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
@@ -871,7 +894,10 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         stop_ids,
         ignore_eos,
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
-        images,
+        images: images.into(),
+        hit: None,
+        fingerprints: Vec::new(),
+        sparse_slot: None,
         rows_held: None,
     })
 }
@@ -961,7 +987,8 @@ fn build_image_part(
 struct SparseImageFallback {
     app: Arc<App>,
     vision_addr: String,
-    records: Vec<Value>,
+    records: Arc<[Value]>,
+    held: Arc<crate::vision::RowsHeld>,
     starts: Vec<u32>,
     rows: Vec<u32>,
     hashes: Vec<u64>,
@@ -986,34 +1013,24 @@ impl SparseImageFallback {
         self,
         prompt_ids: &[u32],
         q: usize,
-    ) -> Result<(u64, mpsc::UnboundedReceiver<EngineEvent>), String> {
-        let first_need = self
-            .starts
-            .iter()
-            .zip(&self.rows)
-            .position(|(&st, &r)| (st as usize) + (r as usize) > q)
-            .unwrap_or(0);
-        let prefix_rows: usize = self.rows[..first_need].iter().map(|&r| r as usize).sum();
-        let rem_cap = self.max_image_rows.saturating_sub(prefix_rows);
-        let subset = &self.records[first_need..];
+    ) -> Result<(u64, mpsc::UnboundedReceiver<EngineEvent>), ApiError> {
+        // The cached length is only a snapshot. A second eviction can precede the retry.
+        let estimate = crate::vision::rows_estimate(self.records.len(), self.max_image_rows);
+        self.held.grow_to(estimate).map_err(|_| ApiError::busy_images())?;
         let enc = encode_image_subset(
-            &self.vision_addr,
-            subset,
-            rem_cap,
-            Some((&self.rows[first_need..], &self.hashes[first_need..])),
-        )
-        .await?;
+            &self.vision_addr, &self.records, self.max_image_rows, Some((&self.rows, &self.hashes)),
+        ).await.map_err(ApiError::engine)?;
+        self.held.shrink_to(self.rows.iter().map(|&r| r as usize).sum());
         let enc_ms = enc.ms;
-        let (flags, images) = build_image_part(&self.starts, &self.rows, &self.hashes, first_need, Some(enc), self.base_flags);
+        let (flags, images) = build_image_part(&self.starts, &self.rows, &self.hashes, 0, Some(enc), self.base_flags);
         let mut submit = self.submit_template.clone();
         submit.flags = flags;
         submit.prefix_hint = q as u32;
         submit.prompt = prompt_ids.to_vec();
         submit.images = Some(images);
-        let (req_id, rx) = self.app.engine.submit(submit)?;
+        let (req_id, rx) = self.app.engine.submit(submit).map_err(ApiError::engine)?;
         eprintln!(
-            "req {req_id} images: sparse fallback at q={q}, encoded {} of {} images in {:.0} ms",
-            subset.len(),
+            "req {req_id} images: sparse fallback at q={q}, encoded {} images in {:.0} ms",
             self.records.len(),
             enc_ms
         );
@@ -1071,11 +1088,11 @@ pub(crate) struct Gen {
 impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
-    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
+    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, ApiError>> {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
-                None => return Some(Err("engine stream ended".into())),
+                None => return Some(Err(ApiError::engine("engine stream ended".into()))),
             };
             match ev {
                 EngineEvent::Tokens(t) => {
@@ -1220,7 +1237,7 @@ impl Gen {
                     if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
-                        return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
+                        return Some(Err(ApiError::engine(if d.error.is_empty() { "engine error".into() } else { d.error })));
                     }
                     if self.stopped.is_none() {
                         self.flush(out);
@@ -1231,7 +1248,7 @@ impl Gen {
                         out.truncate(out_before_finish);
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
-                        return Some(Err("repetition loop interrupted an incomplete tool call".into()));
+                        return Some(Err(ApiError::engine("repetition loop interrupted an incomplete tool call".into())));
                     }
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
@@ -1585,19 +1602,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         return Err(bad("image, audio and video input are not supported".into()));
     };
     let max_rows = app.cfg.max_image_rows;
-    let img_fps: Vec<Option<[u8; 32]>> = p.images.iter().map(crate::vision::inline_fingerprint).collect();
-    let allow_sparse = (info.caps & HELLO_CAP_SPARSE_IMAGES) != 0 && crate::vision::sparse_images_enabled();
-    let probe = if allow_sparse {
-        let app2 = app.clone();
-        let text = p.prompt.clone();
-        let fps = img_fps.clone();
-        tokio::task::spawn_blocking(move || app2.sessions.lock().unwrap().probe_image_prefix(&text, &app2.tok, &fps, max_rows))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
-    } else {
-        None
-    };
-
+    let img_fps = p.fingerprints.clone();
+    let held = p.rows_held.as_ref().expect("admitted image request");
+    let probe = p.hit.as_ref().filter(|_| info.caps & HELLO_CAP_SPARSE_IMAGES != 0);
     let (rows, hashes, mut suffix_enc, mut skipped, mut adaptive, mut encoder_ms) = if let Some(hit) = probe {
         let k = hit.rows.len();
         let prefix_rows: usize = hit.rows.iter().map(|&r| r as usize).sum();
@@ -1605,7 +1612,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             return Err(bad(crate::vision::too_many_rows_error(max_rows, prefix_rows)));
         }
         if k == p.images.len() {
-            (hit.rows, hit.hashes, None, k, hit.adaptive, 0.0)
+            (hit.rows.clone(), hit.hashes.clone(), None, k, hit.adaptive, 0.0)
         } else {
             let tail = &p.images[k..];
             let rem_cap = max_rows - prefix_rows;
@@ -1614,14 +1621,16 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             }
             let enc = encode_image_subset(&addr, tail, rem_cap, None).await.map_err(map_vision_err)?;
             let ms = enc.ms;
-            let mut all_rows = hit.rows;
+            let mut all_rows = hit.rows.clone();
             all_rows.extend_from_slice(&enc.rows);
-            let mut all_hashes = hit.hashes;
+            let mut all_hashes = hit.hashes.clone();
             all_hashes.extend_from_slice(&enc.hashes);
             let ad = hit.adaptive || crate::vision::is_adaptive_hash(&img_fps[k..], &enc.hashes);
             (all_rows, all_hashes, Some(enc), k, ad, ms)
         }
     } else {
+        // The engine may have reconnected without sparse support while waiting at the gate.
+        held.grow_to(crate::vision::rows_estimate(p.images.len(), max_rows)).map_err(|_| ApiError::busy_images())?;
         let enc = encode_image_subset(&addr, &p.images, max_rows, None).await.map_err(map_vision_err)?;
         let (r, h, ms) = (enc.rows.clone(), enc.hashes.clone(), enc.ms);
         let ad = crate::vision::is_adaptive_hash(&img_fps, &h);
@@ -1637,9 +1646,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let (ids, starts) = crate::vision::expand(&ids, &rows).map_err(bad)?;
     let (n_images, n_rows) = (rows.len(), rows.iter().sum::<u32>());
     // the encoder has said what the images really take: hold that, not the estimate
-    if let Some(held) = &p.rows_held {
-        held.shrink_to(n_rows as usize);
-    }
+    held.shrink_to(rows[skipped..].iter().map(|&r| r as usize).sum());
     let spans: Vec<(u32, u32, u64)> =
         starts.iter().zip(&rows).zip(&hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
     let (plan, guard) = {
@@ -1680,6 +1687,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             .position(|(&st, &r)| (st as usize) + (r as usize) > plan.reused);
         if let Some(from) = first_uncovered {
             let prefix_rows: usize = rows[..from].iter().map(|&r| r as usize).sum();
+            drop(suffix_enc);
+            let estimate = crate::vision::rows_estimate(rows.len() - from, max_rows.saturating_sub(prefix_rows));
+            held.grow_to(estimate).map_err(|_| ApiError::busy_images())?;
             let enc = encode_image_subset(
                 &addr,
                 &p.images[from..],
@@ -1688,6 +1698,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             )
             .await
             .map_err(map_vision_err)?;
+            held.shrink_to(rows[from..].iter().map(|&r| r as usize).sum());
             encoder_ms += enc.ms;
             adaptive = adaptive || crate::vision::is_adaptive_hash(&img_fps[from..], &enc.hashes);
             suffix_enc = Some(enc);
@@ -1734,6 +1745,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             app: app.clone(),
             vision_addr: addr,
             records: p.images.clone(),
+            held: held.clone(),
             starts,
             rows,
             hashes,
@@ -1821,10 +1833,10 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
-    let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
-    hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
+    let p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
+    let p = admit_images(app, p).await?;
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
     // stream that has to wait starts at once and carries comments meanwhile, so that its client's
     // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
@@ -1834,6 +1846,29 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     }
     let pass = app.gate.enter(&app.engine).await.map_err(refused)?;
     Ok(Admitted { p, req, pass: Some(pass), received_at })
+}
+
+async fn admit_images(app: &Arc<App>, mut p: Prepared) -> Result<Prepared, ApiError> {
+    if p.images.is_empty() {
+        return Ok(p);
+    }
+    if crate::vision::sparse_images_enabled()
+        && app.engine.info().is_some_and(|i| i.caps & HELLO_CAP_SPARSE_IMAGES != 0)
+    {
+        p.sparse_slot = Some(app.sparse_slots.clone().try_acquire_owned().map_err(|_| ApiError::busy_images())?);
+        let a = app.clone();
+        p = tokio::task::spawn_blocking(move || {
+            p.fingerprints = p.images.iter().map(crate::vision::inline_fingerprint).collect();
+            if p.fingerprints[0].is_some() {
+                p.hit = a.sessions.lock().unwrap()
+                    .probe_image_prefix(&p.prompt, &a.tok, &p.fingerprints, a.cfg.max_image_rows)
+                    .filter(|h| !h.adaptive || h.rows.len() == p.images.len());
+            }
+            p
+        }).await.map_err(|e| ApiError::engine(e.to_string()))?;
+    }
+    hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
+    Ok(p)
 }
 
 /// A non-streamed answer: everything the model said, and how it ended.
@@ -1846,12 +1881,7 @@ pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError
         match end {
             None => continue,
             Some(Ok(end)) => return Ok((all, end)),
-            Some(Err(e)) => {
-                if e.starts_with("numerical_corruption") {
-                    return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "numerical_error", e));
-                }
-                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e));
-            }
+            Some(Err(e)) => return Err(e),
         }
     }
 }
@@ -2079,7 +2109,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         let mut burst_ema: f64 = 2.0;
         let mut next_send: tokio::time::Instant = tokio::time::Instant::now();
         let mut out = Vec::new();
-        let mut finished: Option<Result<End, String>> = None;
+        let mut finished: Option<Result<End, ApiError>> = None;
         let urgent_prefix_on = std::env::var("DSGB10_SSE_URGENT_PREFIX")
             .ok()
             .map(|v| v != "0")
@@ -2123,7 +2153,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                         send_all(&tx, wire.finish(&end)).await;
                     }
                     Err(e) => {
-                        send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
+                        send_all(&tx, wire.error(&e)).await;
                     }
                 }
                 break;
@@ -2791,6 +2821,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn suffix_reservation_stops_at_remaining_request_budget() {
+        let mut cfg = cfg();
+        cfg.vision_addr = Some("unused".into());
+        cfg.max_image_rows = 1200;
+        let budget = crate::vision::RowsInFlight::new(1200);
+        let other = budget.reserve(900).unwrap();
+        let mut p = prepare(&cfg, &image_request(2)).unwrap();
+        p.hit = Some(crate::session::ImagePrefixHit { rows: vec![900], hashes: vec![1], adaptive: false });
+        assert!(hold_image_rows_or(&cfg, &budget, &mut p).is_ok());
+        assert_eq!(budget.in_flight(), 1200);
+        drop(p);
+        assert_eq!(budget.in_flight(), other.rows());
+    }
+
+    #[test]
     fn image_rows_in_flight_are_limited() {
         use crate::vision::{RowsInFlight, DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT, MAX_IMAGE_ROWS};
         let mut cfg = cfg();
@@ -2956,6 +3001,8 @@ pub(crate) mod tests {
         let enc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let enc_addr = enc_listener.local_addr().unwrap().to_string();
         let (ec, ei) = (enc_calls.clone(), enc_imgs.clone());
+        let reject_encode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject = reject_encode.clone();
         let enc_task = tokio::spawn(async move {
             while let Ok((mut s, _)) = enc_listener.accept().await {
                 let mut n4 = [0u8; 4];
@@ -2968,6 +3015,9 @@ pub(crate) mod tests {
                 let recs = req["images"].as_array().unwrap();
                 ec.fetch_add(1, Ordering::SeqCst);
                 ei.fetch_add(recs.len(), Ordering::SeqCst);
+                if reject.swap(false, Ordering::SeqCst) {
+                    continue; // disconnect after the retry has acquired its rows
+                }
                 let mut imgs_meta = Vec::new();
                 let mut total_rows = 0usize;
                 for r in recs {
@@ -3094,14 +3144,46 @@ pub(crate) mod tests {
             let app = app.clone();
             async move {
                 let req = json!({"model": "test", "messages": msgs, "max_tokens": 8, "temperature": 0});
-                let mut p = prepare(&app.cfg, &req).unwrap();
-                hold_image_rows_or(&app.cfg, &app.image_rows, &mut p).unwrap_or_else(|e| panic!("{}", e.message));
+                let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
                 let pass = app.gate.enter(&app.engine).await.unwrap();
                 let mut gen = start(&app, &p, pass, Instant::now()).await.unwrap_or_else(|e| panic!("{}", e.message));
                 let (_deltas, end) = collect(&mut gen).await.unwrap_or_else(|e| panic!("{}", e.message));
                 end
             }
         };
+
+        // Dropping a queued request must release its row lease and its sparse body permit.
+        let available = app.sparse_slots.available_permits();
+        let queued = admit_images(&app, prepare(&app.cfg, &image_request(1)).unwrap()).await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(app.sparse_slots.available_permits(), available - 1);
+        assert!(app.image_rows.in_flight() > 0);
+        let waiting = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(queued);
+        });
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert_eq!(app.sparse_slots.available_permits(), available);
+        assert_eq!(app.image_rows.in_flight(), 0);
+
+        // Block the probe on the session lock. Cancelling the waiter must not leave
+        // the blocking task holding the body permit once it finishes.
+        let prepared = prepare(&app.cfg, &image_request(1)).unwrap();
+        {
+            let lock = app.sessions.lock().unwrap();
+            let mut probe = Box::pin(admit_images(&app, prepared));
+            use std::future::Future;
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+            assert!(probe.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(app.sparse_slots.available_permits(), available - 1);
+            drop(probe);
+            drop(lock);
+        }
+        let permits = tokio::time::timeout(Duration::from_secs(3), app.sparse_slots.acquire_many(available as u32))
+            .await.unwrap().unwrap();
+        drop(permits);
+        assert_eq!(app.image_rows.in_flight(), 0);
 
         // Turn 1 (cold): 2 images -> encoder called once with 2 images, full FLAG_IMAGES
         let m1 = json!([{"role": "user", "content": [{"type": "text", "text": long_intro}, img_a, img_b]}]);
@@ -3115,7 +3197,22 @@ pub(crate) mod tests {
             {"role": "assistant", "content": "OK"},
             {"role": "user", "content": "follow up without new images"}
         ]);
+        let full = app.image_rows.reserve(app.image_rows.max()).unwrap();
+        let cold = prepare(&app.cfg, &image_request(1)).unwrap();
+        assert_eq!(admit_images(&app, cold).await.err().unwrap().status, StatusCode::TOO_MANY_REQUESTS);
+        // Simulate a reconnect to a dense-only engine after sparse admission.
+        let req = json!({"messages":m2, "max_tokens":8});
+        let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let mut dense = info.clone();
+        dense.caps &= !HELLO_CAP_SPARSE_IMAGES;
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let err = start_images(&app, &p, pass, dense, Instant::now()).await.err().unwrap();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(enc_calls.load(Ordering::SeqCst), 1);
+        drop(p);
         let e2 = run_turn(m2.clone()).await;
+        drop(full);
+        assert_eq!(app.image_rows.in_flight(), 0);
         assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (1, 2), "warm turn must make 0 encoder calls");
         assert!(e2.usage.cached > 0);
         {
@@ -3147,9 +3244,38 @@ pub(crate) mod tests {
             {"role": "assistant", "content": "OK"},
             {"role": "user", "content": "after engine eviction"}
         ]);
-        let e4 = run_turn(m4).await;
+        let e4 = run_turn(m4.clone()).await;
         assert_eq!(e4.usage.cached, 0, "evicted session fell back to cold prefill seamlessly");
         assert_eq!((enc_calls.load(Ordering::SeqCst), enc_imgs.load(Ordering::SeqCst)), (3, 6), "fallback encoded all 3 omitted images");
+
+        // Evict again with the budget full. The retry must fail before contacting the encoder.
+        let full = app.image_rows.reserve(app.image_rows.max()).unwrap();
+        evict_next.store(true, Ordering::SeqCst);
+        let req = json!({"messages":m4, "max_tokens":8});
+        let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let mut gen = start(&app, &p, pass, Instant::now()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let err = collect(&mut gen).await.err().unwrap();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(enc_calls.load(Ordering::SeqCst), 3);
+        drop((gen, p, full));
+        assert_eq!(app.image_rows.in_flight(), 0);
+
+        // A failed encoder RPC after grow_to must return the entire budget on exit.
+        run_turn(m1.clone()).await;
+        let req = json!({"messages":m2, "max_tokens":8});
+        let p = admit_images(&app, prepare(&app.cfg, &req).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(app.image_rows.in_flight(), 0);
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        evict_next.store(true, Ordering::SeqCst);
+        reject_encode.store(true, Ordering::SeqCst);
+        let mut gen = start(&app, &p, pass, Instant::now()).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(collect(&mut gen).await.is_err());
+        assert!(!reject_encode.load(Ordering::SeqCst));
+        assert!(app.image_rows.in_flight() > 0);
+        drop((gen, p));
+        assert_eq!(app.image_rows.in_flight(), 0);
+        assert!(app.image_rows.reserve(app.image_rows.max()).is_ok());
 
         enc_task.abort();
         eng_task.abort();
