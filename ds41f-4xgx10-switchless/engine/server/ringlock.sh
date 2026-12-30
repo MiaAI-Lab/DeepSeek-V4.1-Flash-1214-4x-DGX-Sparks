@@ -124,7 +124,7 @@ ring_stop_ranks() {  # the order of run4.sh stop: rank 0 first, then whatever is
   pkill -x dsgb10_rank
   bash -c "$(ring_reap 10)" &
   for w in "${RING_BOXES[@]}"; do
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$w" "$(ring_reap 5)" &
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$w" "$(ring_reap 5)" &
   done
   wait
 }
