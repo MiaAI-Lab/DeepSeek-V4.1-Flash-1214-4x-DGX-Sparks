@@ -58,6 +58,8 @@ struct PrefillPlan {
   Projection projection;
 };
 
+enum class TerminalFfn { full, compact_last, skip };
+
 struct PrefillMode {
   int toa = -1;
   bool split = true, dmr = true, up96 = true, attn64 = true;
@@ -65,6 +67,11 @@ struct PrefillMode {
   bool strided = true, local_pair = false, pack_qkv = true, wpf_fuse = true;
   bool wqb_overlap = true, idx_overlap = false, woa_fp8 = true, woa_pq = true;
   bool ldsm = true, sh_overlap = false, engram_dedup = true;
+  bool local_wob = true, last39 = true, skip39 = true, small_opt = true;
+
+  static constexpr bool has_wave_probe(int mask, int layer) {
+    return layer >= 0 && layer < 32 && ((static_cast<uint32_t>(mask) >> layer) & 1u) != 0;
+  }
 
   bool pairs(int pos, int rows) const {
     return local_pair && (pos & 7) == 0 && rows >= 64 && (rows & 1) == 0;
@@ -110,6 +117,10 @@ inline const PrefillMode& prefill_mode() {
     flag("DSGB10_PF_LDSM_A", m.ldsm);
     flag("DSGB10_PF_SH_OVERLAP", m.sh_overlap);
     flag("DSGB10_PF_ENGRAM_DEDUP", m.engram_dedup);
+    flag("DSGB10_PF_LOCAL_WOB", m.local_wob);
+    flag("DSGB10_PF_LAST39", m.last39);
+    flag("DSGB10_PF_SKIP39", m.skip39);
+    flag("DSGB10_PF_SMALL_OPT", m.small_opt);
     return m;
   }();
   return mode;
