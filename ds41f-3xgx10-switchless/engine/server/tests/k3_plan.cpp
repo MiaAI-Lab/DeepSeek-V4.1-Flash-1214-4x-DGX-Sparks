@@ -65,4 +65,14 @@ int main() {
   second[2] = a;
   b[sizeof b - 2] = '1';
   CHECK(base.difference(srv::execution_contract(1, 42, second)));
+
+  // Small-M prefill defaults & safe wave_probe bit test (no UB at L >= 32).
+  {
+    model::PrefillMode def;
+    CHECK(def.local_wob && def.last39 && def.skip39 && def.small_opt);
+    CHECK(model::PrefillMode::has_wave_probe(1 << 10, 10));
+    CHECK(!model::PrefillMode::has_wave_probe(1 << 10, 39));
+    CHECK(!model::PrefillMode::has_wave_probe(-1, 32));
+    CHECK(!model::PrefillMode::has_wave_probe(-1, -1));
+  }
 }

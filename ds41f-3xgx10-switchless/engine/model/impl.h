@@ -20,6 +20,7 @@
 #include "kernels/dsk.h"
 #include "model/model.h"
 #include "model/ops.h"
+#include "model/prefill_plan.h"
 
 namespace model {
 namespace detail {
@@ -366,7 +367,8 @@ struct Model::Impl {
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void ffn_p(int L, int M);
+  void local_wob_rs_p(int L, int M, bool do_rs_join, bool prof);
+  void ffn_p(int L, int M, TerminalFfn terminal = TerminalFfn::full);
   void ffn_front_ab_p(int L, int M, bool leave_ag1_async = false, const uint8_t* sh0_yq = nullptr,
                       const uint8_t* sh0_ys = nullptr, int sh0_M0 = 0, int sh0_M1 = 0);
   void wave_probe(int L, int a, int M);

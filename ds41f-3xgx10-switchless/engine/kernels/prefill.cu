@@ -1019,7 +1019,8 @@ __device__ __forceinline__ int tile_pos(int i, int nt, int k) {
 __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx, int P, int E, int* __restrict__ cnt,
                                                      int* __restrict__ off, int* __restrict__ cursor,
                                                      int* __restrict__ ntiles, int4* __restrict__ tiles,
-                                                     int* __restrict__ done, int ndone, int ord) {
+                                                     int* __restrict__ done, int ndone, int ord,
+                                                     int tile_rows = kTileRows) {
   __shared__ int sc[1024], snt[1024], wsum[32], stot;
   const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
   sc[e] = 0;
@@ -1071,7 +1072,7 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
       rank += cj > c || (cj == c && j < e);
     }
   }
-  const int nt = (c + kTileRows - 1) / kTileRows;
+  const int nt = (c + tile_rows - 1) / tile_rows;
   snt[rank] = nt;
   __syncthreads();
   const int mine = snt[e];  // tiles of the expert ranked e
@@ -1081,7 +1082,7 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
   __syncthreads();
   if (e < E)
     for (int j = 0; j < nt; ++j)
-      tiles[tile_pos(snt[rank] + j, stot, ord)] = make_int4(e, ex + j * kTileRows, min(kTileRows, c - j * kTileRows), c);
+      tiles[tile_pos(snt[rank] + j, stot, ord)] = make_int4(e, ex + j * tile_rows, min(tile_rows, c - j * tile_rows), c);
 }
 
 __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restrict__ wts, int n,
@@ -1153,8 +1154,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   pdl_launch_dependents();
   pdl_wait();
-  const int4 te = a.tiles[blockIdx.y];  // (read beside the count: entries past it are stale, never used)
   if ((int)blockIdx.y >= *a.ntiles) return;
+  const int4 te = a.tiles[blockIdx.y];
   const int e = te.x, base = te.y, rows = te.z;
   const int q = blockIdx.x, nq = q * 4 + warp;  // this warp's n16 group of w1 / w3
   const int mt = (rows + 15) / 16;              // m16 tiles with rows
@@ -1705,6 +1706,153 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   }
 }
 
+// Small-expert prefill Down (rows <= 16): 17,024 B smem on K3 (4 CTAs/SM vs 59,392 B = 1 CTA/SM in
+// k_moe_down_g) and 16 accumulator regs, preserving exact K32 accumulation, BF16 output, fused combine,
+// and K3 indexed_exceptions scale loading (0-bit exact).
+constexpr int kDownGM16Smem = 16 * kInterP + 16 * kKB2P + 16 * (128 + 8) * 2;
+
+template <int D, bool FUSED, bool H, bool CS = false>
+__global__ void __launch_bounds__(128, 4) k_moe_down_g_m16(MoePArgs a) {
+  constexpr int kM16 = 16, LDA = kInterP, LDO = 128 + 8, NS = kP2P;
+  static_assert(NS % D == 0, "the ring holds whole steps of a column block");
+  extern __shared__ __align__(16) uint8_t dsm[];
+  uint8_t* sA = dsm;
+  uint8_t* sS = dsm + kM16 * LDA;
+  __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(dsm + kM16 * LDA + kM16 * kKB2P);
+  __shared__ int sgrp[kM16], nsgrp;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = FUSED ? blockIdx.x : blockIdx.y;
+  if (tile >= *a.ntiles) return;
+  const int4 te = a.tiles[tile];
+  const int cb1 = a.cb0 + (FUSED ? blockIdx.y : blockIdx.x) * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
+  const int e = te.x, base = te.y, rows = te.z;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kM16), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_o = l2_policy(FUSED ? (a.l2 & 4 ? 2 : 0) : (a.l2 & 2 ? 1 : 0));
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < kM16 * (LDA / 16); i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+                  a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < kM16 * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
+  }
+  const int ngroups = (a.M + kGroupRows - 1) / kGroupRows;
+  int grp = 0, target = 0;
+  if (FUSED && tid < rows) {
+    grp = a.perm_tok[base + tid] / kGroupRows;
+    target = kTopK * (min(a.M, (grp + 1) * kGroupRows) - grp * kGroupRows);
+  }
+  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
+  const uint8_t* s0 = a.w.c2.indexed_exceptions ? nullptr
+                                                : a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
+  const uint32_t* c0 = CS ? a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P : nullptr;
+  uint32_t fl_cur[2] = {}, fl_nxt[2] = {};
+  auto load_fl = [&](int b, uint32_t (&fl)[2]) {
+    if constexpr (CS) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) fl[i] = __ldg(c0 + (size_t)(8 * b + i) * kB2P + kP2P);
+    }
+  };
+  if constexpr (CS) {
+    load_fl(0, fl_cur);
+    if (nb > 1) load_fl(1, fl_nxt);
+  }
+  uint4 w[D][2];
+  uint32_t s[D][2];
+  auto load = [&](int j, int b_l, int p_l, const uint32_t (&fl_l)[2]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const size_t st = (size_t)(8 * b_l + i) * kP2P + p_l;
+      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      if constexpr (CS) {
+        const auto* code = c0 + (size_t)(8 * b_l + i) * kB2P + p_l;
+        s[j][i] = a.w.c2.indexed_exceptions
+                      ? load_exception<H>(code, a.w.s2, g, (fl_l[i] >> p_l) & 1u, pol_w)
+                      : ldg32_sel<H>(fl_l[i], 1u << p_l, s0 + st * 32, code, pol_w);
+      } else
+        s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
+    }
+  };
+#pragma unroll
+  for (int j = 0; j < D; ++j) load(j, 0, j, fl_cur);
+  cp_async_wait<0>();
+  __syncthreads();
+  float acc[4][4];
+  for (int b = 0; b < nb; ++b) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+#pragma unroll
+    for (int p = 0; p < NS; ++p) {
+      const int j = p % D;
+      uint32_t sw[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if constexpr (CS)
+          if (!(fl_cur[i] >> p & 1u)) sw[i] = ((sw[i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int unit = 2 * p + blk;
+        const int r = g;
+        const int off = 32 * (unit ^ ((r >> 1) & 1)) + 8 * t;
+        const uint2 lo = *reinterpret_cast<const uint2*>(sA + r * LDA + off);
+        const uint2 hi = *reinterpret_cast<const uint2*>(sA + (r + 8) * LDA + off);
+        const uint32_t sfa = sS[(g + 8 * (lane & 1)) * kKB2P + unit];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint32_t word = (&w[j][i].x)[2 * h + blk];
+            uint32_t b0, b1;
+            e2m1x8_expand(word, b0, b1);
+            const uint32_t sfb = (sw[i] >> (8 * (2 * h + blk))) & 0xFFu;
+            mma_e4m3_e2m1(acc[2 * i + h], lo.x, hi.x, lo.y, hi.y, b0, b1, sfa, sfb);
+          }
+      }
+      const int db = (p + D) / NS;
+      if (b + db < nb) load(j, b + db, (p + D) % NS, db ? fl_nxt : fl_cur);
+    }
+    if constexpr (CS) {
+      fl_cur[0] = fl_nxt[0];
+      fl_cur[1] = fl_nxt[1];
+      if (b + 2 < nb) load_fl(b + 2, fl_nxt);
+    }
+    const int ng = cb1 + b;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int r = g, c = 32 * warp + 8 * j + 2 * t;
+      *reinterpret_cast<uint32_t*>(&sO[r * LDO + c]) = pack_bf16x2(acc[j][0], acc[j][1]);
+      *reinterpret_cast<uint32_t*>(&sO[(r + 8) * LDO + c]) = pack_bf16x2(acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    for (int i = tid; i < rows * 16; i += 128) {
+      const int r = i >> 4, c8 = i & 15;
+      stg128<H>(a.dout + (size_t)(base + r) * kDimP + ng * 128 + 8 * c8,
+                *reinterpret_cast<const uint4*>(&sO[r * LDO + 8 * c8]), pol_o);
+    }
+    if constexpr (FUSED) {
+      if (tid == 0) nsgrp = 0;
+      __syncthreads();
+      if (tid < rows) {
+        __threadfence();
+        if (atomicAdd(&a.done[ng * ngroups + grp], 1) == target - 1) {
+          __threadfence();
+          sgrp[atomicAdd(&nsgrp, 1)] = grp;
+        }
+      }
+      __syncthreads();
+      for (int i = 0; i < nsgrp; ++i) combine_group<H>(a, ng, sgrp[i]);
+    }
+  }
+}
+
 template <bool H>
 __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
   pdl_launch_dependents();
@@ -1821,8 +1969,24 @@ struct MoePWs {
   size_t bytes;
 };
 
+constexpr int kM16CapCeiling = 512;
+
+static int pf_m16_max() {
+  static const int cap = [] {
+    const char* e = std::getenv("DSGB10_PF_M16");
+    if (e && *e && std::atoi(e) == 0) return 0;
+    const char* m = std::getenv("DSGB10_PF_M16_MAX");
+    if (m && *m) return std::max(0, std::min(kM16CapCeiling, std::atoi(m)));
+    return 128;
+  }();
+  return cap;
+}
+
 MoePWs carve(void* base, int M, int E) {
-  const size_t P = (size_t)M * kTopK, maxt = E + P / kTileRows + 1;
+  // Reserve 16-row tile capacity up to kM16CapCeiling unconditionally so runtime m16/cap toggles
+  // never overflow tiles[] into perm_tok[] (at most +2.3 KiB at M=512; bytes stays monotonic in M).
+  const int tile_rows = M <= kM16CapCeiling ? 16 : kTileRows;
+  const size_t P = (size_t)M * kTopK, maxt = E + P / tile_rows + 1;
   uint8_t* p = static_cast<uint8_t*>(base);
   size_t o = 0;
   auto take = [&](size_t b) {
@@ -1879,6 +2043,19 @@ void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, bool cs, cud
   a.gcb = G;
   const int ncg = (a.ncb + G - 1) / G;
   launch_pdl(fn, fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGSmem, st, true, a);
+}
+
+void launch_down_g_m16(MoePArgs a, int G, int maxt, bool fused, bool h, bool cs, cudaStream_t st) {
+  constexpr int kDm16 = 3;  // kP2P = 12, 12 % 3 == 0
+  using K = void (*)(MoePArgs);
+  static const K ks[2][2][2] = {
+      {{k_moe_down_g_m16<kDm16, false, false, false>, k_moe_down_g_m16<kDm16, false, false, true>},
+       {k_moe_down_g_m16<kDm16, false, true, false>, k_moe_down_g_m16<kDm16, false, true, true>}},
+      {{k_moe_down_g_m16<kDm16, true, false, false>, k_moe_down_g_m16<kDm16, true, false, true>},
+       {k_moe_down_g_m16<kDm16, true, true, false>, k_moe_down_g_m16<kDm16, true, true, true>}}};
+  a.gcb = G;
+  const int ncg = (a.ncb + G - 1) / G;
+  launch_pdl(ks[fused][h][cs], fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGM16Smem, st, true, a);
 }
 
 void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, int epi,
@@ -3700,7 +3877,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const bool compact = compact_up(w);  // Validate split down-only calls as well.
   if (M < 1 || E < kTopK || E > 1024) die("moe_prefill: M=%d E=%d", M, E);
   const MoePWs b = carve(ws, M, E);
-  const int P = M * kTopK, maxt = E + P / kTileRows + 1;
+  const int P = M * kTopK;
   // L2 priorities (MoePArgs::l2): 7 = weights evict_first unless the expert has several tiles, the
   // combine's single-use traffic evict_first, re-read activations evict_last. At M = 8192 that is
   // 19.2 ms against 21.5 without hints (weights of multi-tile experts stay for their next tile).
@@ -3715,6 +3892,10 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
   // the re-read h rows thrash L2 and a separate combine over outputs in DRAM is faster.
   const bool fused = moe_prefill_fuses(M);
+  const int m16_cap = pf_m16_max();
+  const bool use_m16 = m16_cap > 0 && fused && M <= m16_cap && g_tune.dgrp != 0 && g_tune.dring != 6 && g_tune.dring != 9;
+  const int tile_rows = use_m16 ? 16 : kTileRows;
+  const int maxt = E + P / tile_rows + 1;
   // The shared expert (compute-bound) can run on a side stream while the routed experts stream
   // their weights; the combine joins both.
   static thread_local cudaEvent_t ev[2] = {nullptr, nullptr};
@@ -3734,7 +3915,8 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   }
   if (cfg.phases & 1) {
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
-               b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder);
+               b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder,
+               tile_rows);
     launch_pdl(k_moe_scatter, dim3((P + 255) / 256), dim3(256), 0, st, true, idx, wts, P, (const int*)b.off,
                b.cursor, b.perm_tok, b.perm_w, b.pos_of);
     if (!fused)
@@ -3746,6 +3928,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   static const int pf_up96 = std::getenv("DSGB10_PF_UP96") ? std::atoi(std::getenv("DSGB10_PF_UP96")) : 1;
   if (cfg.phases & 4) {
     if (pf_up96 && M >= 2048) {
+      if (use_m16) die("moe_prefill: m16 unexpectedly active for up96 (M=%d)", M);
       if (compact) launch_up_96x192<true>(a, b, M, E, h, cs13, cfg.hq_perm, st);
       else launch_up_96x192<false>(a, b, M, E, h, cs13, cfg.hq_perm, st);
     } else if (compact) {
@@ -3762,6 +3945,7 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const bool use_p24a = pf_w2_p24a != 0 && !fused && (cfg.phases & 8) &&
                         (a.cb0 % 2 == 0) && (a.ncb % 2 == 0) && M >= 1024;
   if (use_p24a && (pf_w2_p24a < 0 || (cfg.phases & 16))) {
+    if (use_m16) die("moe_prefill: m16 unexpectedly active for p24a (M=%d)", M);
     launch_down_p24a(a, b, M, E, pf_w2_p24a, h, cs2, st);
     if (pf_w2_p24a > 0) return;
     if (cfg.phases & 16)
@@ -3775,7 +3959,10 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
                   : fused          ? (pf_sm && M <= 256 ? pf_smg : kDownGroupF)
                   : g_tune.down_m > 0 && M >= g_tune.down_m ? 10
                                                             : kDownGroup;
-    if (G > 0)
+    if (use_m16) {
+      const int def_g = pf_smg > 0 ? std::min(a.ncb, pf_smg) : std::min(a.ncb, 10);
+      launch_down_g_m16(a, std::max(1, G > 0 ? G : def_g), maxt, fused, h, cs2, st);
+    } else if (G > 0)
       launch_down_g(a, G, maxt, fused, h, cs2, st);
     else {
       using K = void (*)(MoePArgs);

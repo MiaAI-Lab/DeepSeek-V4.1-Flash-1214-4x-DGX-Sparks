@@ -182,8 +182,27 @@ void synthetic() {
   dsk::PrefillTuning t{};
   t.upf = 1;
   dsk::prefill_tuning(t);
-  for (int m : {65, 256, M})
+  for (int m : {1, 16, 17, 65, 128, 256, M})
     check("prefill", m, [&](auto& w, float* y) { dsk::moe_prefill(xq, xs, m, idx, wts, E, w, ws, y, 0); });
+  // Bit-exact parity of m16 down (dgrp=10) vs m64 down_p (dgrp=0) on compact scales with exact cap==M workspace.
+  for (int m : {1, 16, 17, 65, 128}) {
+    auto ws_exact = dev.make<uint8_t>(dsk::moe_prefill_workspace_bytes(m, E));
+    auto run_grp = [&](int dgrp, float* y) {
+      dsk::PrefillTuning tg{};
+      tg.dgrp = dgrp;
+      dsk::prefill_tuning(tg);
+      dsk::moe_prefill(xq, xs, m, idx, wts, E, b, ws_exact, y, 0);
+    };
+    CUDA_CHECK(cudaMemset(y0, 0xff, m * D * 4));
+    CUDA_CHECK(cudaMemset(y1, 0, m * D * 4));
+    run_grp(0, y0);
+    run_grp(10, y1);
+    std::vector<float> f0(m * D), f1(m * D);
+    CUDA_CHECK(cudaMemcpy(f0.data(), y0, m * D * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(f1.data(), y1, m * D * 4, cudaMemcpyDeviceToHost));
+    if (std::memcmp(f0.data(), f1.data(), f0.size() * 4) != 0) die("m16 vs m64 prefill mismatch at M=%d", m);
+  }
+  dsk::prefill_tuning(t);
   // Force more than four raw groups per W2 tile, including all late loads.
   encode(dev, 2, a.s2, b.s2, a.c2, b.c2, dsk::ScaleMatrix::down);
   for (int m : {1, 7, 9, 16})
