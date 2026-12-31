@@ -2,6 +2,10 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased
+
+- **Per-request refusal edits (`EDIT_ABLIT_FILE`, `EDIT_DERISKED_FILE`, `DEFAULT_VARIANT`; [`docs/refusal-edits.md`](ds41f-4xgx10-switchless/docs/refusal-edits.md)):** the stock 1214 weights also serve mrfakename's abliteration (`MODEL_NAME-ablit`: `y -= 1.6·Q(Qᵀy)` on `wo_b` and the shared expert's `w2`, every layer) and Blackfrost's DERISKED edit (`MODEL_NAME-derisked`: a rank-1 term on `wo_b` of layers 14–37), applied inside the captured graphs on the rows of the requests that choose them; stock rows are never written. Tools and CPU checks in `ds41f-4xgx10-switchless/tools/edits/`; the edit files are not in git but on Hugging Face ([`nicksdjohnson/DeepSeek-V4.1-Flash-1214-refusal-edits`](https://huggingface.co/nicksdjohnson/DeepSeek-V4.1-Flash-1214-refusal-edits), pinned by revision and SHA-256), fetched on first use by `tools/edits/fetch.sh`; the variant rides in SUBMIT's flags and HELLO's features word; prefix reuse is keyed by variant. Tested on four DGX Sparks before the rebase onto `main` at `2e698ac` (stock bit-identical to v1.9 with and without the files; runbook and results in [`docs/refusal-edits-hardware-test.md`](ds41f-4xgx10-switchless/docs/refusal-edits-hardware-test.md)); the rebased build is not yet run on hardware. `DSGB10_EDIT_CHECK=1` also checks the shared-expert activations the decode correction reads.
+
 ## v1.10 (2026-12-30)
 
 - **Strictly lossless TP=8 & TP=4 `v19–v24` prefill, prompt-packing, and decode optimizations (`73fb1d4`..`84fbfc6`):**

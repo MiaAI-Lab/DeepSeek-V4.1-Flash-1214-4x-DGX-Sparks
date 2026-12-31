@@ -1,5 +1,6 @@
-add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp vmm.cpp live_kv.cpp)
-target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
+add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp vmm.cpp
+            live_kv.cpp edits.cpp edit_step.cu)
+target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 
 add_executable(coll_tests tests/coll_tests.cu)
@@ -28,3 +29,8 @@ add_executable(live_kv_test tests/live_kv_test.cpp live_kv.cpp)
 target_include_directories(live_kv_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 add_executable(kv_alias_test tests/kv_alias_test.cu)
 target_link_libraries(kv_alias_test dsmodel)
+
+# Run-time refusal edits (docs/refusal-edits.md): the edit files, the FP8 helpers and W2^T Q on the host; no GPU
+add_executable(edits_test tests/edits_test.cpp edits.cpp)
+target_include_directories(edits_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(edits_test PRIVATE DSGB10_EDIT_DATA="${CMAKE_SOURCE_DIR}/../tools/edits/data")

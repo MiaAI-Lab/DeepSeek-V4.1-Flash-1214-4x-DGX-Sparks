@@ -55,7 +55,8 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION
+  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION;
+                                 // bits 8..11: the variant (see Variants)
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -139,6 +140,35 @@ With tools present the encoding keeps every turn's reasoning, so an agent loop (
 call → tool result → assistant ...) re-sends exactly the history that is in the KV state, and each
 turn prefills only the new tool results. Without tools, thinking-mode history drops the previous
 reasoning, so a turn reuses the prefix up to the previous assistant message.
+
+## Variants (selectable refusal edits)
+
+One set of weights serves up to three variants, chosen per request ([refusal-edits.md](refusal-edits.md)):
+0 `stock`, 1 `ablit`, 2 `derisked` (3..15 reserved).
+
+- `SUBMIT`: the variant id is in `flags` bits 8..11 (`flags & 0xF00) >> 8`). 0 is stock, so every
+  `SUBMIT` of before means stock.
+- `HELLO_ENGINE`: after `name[name_len]` an engine may send one `u32 features` word (absent: 0; the same
+  optional word the grammar feature uses). Bit 1 (`2`): the engine reads the variant field; then bit
+  16 + v says variant v is loaded (bit 16, stock, always set). An engine sends the word only when an edit
+  file is loaded, so an engine without it serves stock only.
+- Rank 0 answers a `SUBMIT` for a variant it has not loaded with `DONE{ERROR}` and the text
+  `variant <name> is not loaded`. A session's state is of one variant: rank 0 never continues or forks a
+  session of another variant.
+- The front-end sends a variant only to an engine that lists it. A request's `model` ending
+  (case-insensitively) in `-stock`, `-ablit` or `-derisked` selects that variant whatever comes before it;
+  any other name, or none, selects `--default-variant` (stock by default). A variant the engine does not
+  list is answered 400 (OpenAI: `invalid_request_error`, `param: "model"`, `code: "model_not_found"`;
+  Anthropic: `invalid_request_error`) before anything is sent; before the first `HELLO` only stock is
+  served. `/v1/models` lists `<MODEL_NAME>` (the default variant, when loaded) and `<MODEL_NAME>-<variant>`
+  for every loaded variant; answers carry `<MODEL_NAME>` for the default variant and
+  `<MODEL_NAME>-<variant>` for another (the Anthropic route keeps a name without a suffix as sent).
+- Session matching (session.rs) considers only sessions of the request's variant, for continuations and
+  forks alike; the saved table (`--table-file`, format `DSFT0003`) keeps each session's variant, and a
+  table of before (`DSFT0002`) loads as stock.
+- `dsfront mock-engine --variants ablit,derisked` advertises those, refuses the others as rank 0 does,
+  never reuses a session of another variant, and starts each answer of a variant other than stock with
+  `[variant <name>]`.
 
 ## Front-end behaviour that rank 0 can rely on
 

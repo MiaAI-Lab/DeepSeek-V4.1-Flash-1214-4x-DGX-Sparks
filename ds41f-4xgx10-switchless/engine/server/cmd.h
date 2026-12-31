@@ -102,6 +102,9 @@ struct Cmd {
   // that no allocation evicts the stored part of a session whose working state a slot holds
   int32_t live[model::kMaxSlots] = {};
   uint32_t empty = 0;  // bit s: slot s holds no session, nor does this command use it (its live KV goes back)
+  // run-time refusal edits (docs/refusal-edits.md): the variant of the session each slot holds (0: stock or none), from
+  // rank 0's sessions (serve.cpp issue); every rank sets the model's table from it first (apply_ops)
+  int32_t slot_edit[model::kMaxSlots] = {};
   int32_t tokens[model::kMaxRows] = {};  // kCmdDecode: tokens[0] is the first step's
   model::Sampling sp{};
   int32_t max_new = 0;  // kCmdDecode: tokens to sample (the loop may compute one more position)

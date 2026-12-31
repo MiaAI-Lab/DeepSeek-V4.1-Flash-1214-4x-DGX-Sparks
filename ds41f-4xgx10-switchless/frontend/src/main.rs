@@ -13,6 +13,9 @@ fn usage() -> ! {
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
+      --default-variant V       stock (default), ablit or derisked: the refusal-edit variant of a request
+                                whose model name has no -stock / -ablit / -derisked suffix; the engine
+                                must have it loaded (docs/refusal-edits.md), else such requests get 400
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
@@ -58,6 +61,7 @@ fn usage() -> ! {
       --delay-ms N              per generated token: 5
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
+      --variants LIST           refusal-edit variants served besides stock (ablit,derisked): none
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
   dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
   dsfront tokenize <file>                             print ids of a file's text
@@ -150,6 +154,12 @@ fn serve(args: &[String]) {
         max_image_rows_in_flight: max_image_rows_in_flight(args),
         table_max_sessions: parse_opt(args, "--table-sessions", 512usize).max(1),
         table_max_tokens: parse_opt(args, "--table-tokens", 16usize << 20).max(1),
+        default_variant: opt(args, "--default-variant").map_or(0, |v| {
+            dsfront::protocol::variant_by_name(&v).unwrap_or_else(|| {
+                eprintln!("bad value for --default-variant: {v} (stock, ablit or derisked)");
+                std::process::exit(2)
+            })
+        }),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -266,6 +276,14 @@ fn mock_engine(args: &[String]) {
         delay: std::time::Duration::from_millis(parse_opt(args, "--delay-ms", 5u64)),
         prefill_tok_per_s: parse_opt(args, "--prefill-tps", 20000f64),
         max_context: parse_opt(args, "--max-context", 1048576u32),
+        variants: opt(args, "--variants").map_or(1, |l| {
+            l.split(',').filter(|x| !x.trim().is_empty()).fold(1u16, |m, x| {
+                m | 1 << dsfront::protocol::variant_by_name(x.trim()).unwrap_or_else(|| {
+                    eprintln!("bad variant in --variants: {x}");
+                    std::process::exit(2)
+                })
+            })
+        }),
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {
         eprintln!("mock engine: {e}");

@@ -122,6 +122,7 @@ void apply_state(model::Model& m, const StateOp& o) {
 }
 
 void apply_ops(model::Model& m, const Cmd& c) {
+  m.set_slot_edits(c.slot_edit);  // run-time refusal edits: each slot's variant, before anything computes
   if (c.slot >= 0) m.use_slot(c.slot);
   for (int s = 0; s < m.slots(); ++s)
     if (c.empty >> s & 1) m.kv_trim(s, model::Model::kKvIdle);

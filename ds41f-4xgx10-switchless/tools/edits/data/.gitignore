@@ -1,0 +1,3 @@
+# fetched from Hugging Face by ../fetch.sh (pinned in HF_SOURCE, checked against SHA256SUMS)
+*.dsedit
+*.dsedit.tmp

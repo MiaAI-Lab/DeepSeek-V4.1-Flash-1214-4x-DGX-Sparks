@@ -43,6 +43,9 @@ struct Session {
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
+    /// The refusal-edit variant whose KV the engine holds for it (protocol.rs VARIANT_*): a request of
+    /// another variant never continues or forks it.
+    variant: u8,
 }
 
 impl Session {
@@ -142,7 +145,9 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-const TABLE_MAGIC: &[u8; 8] = b"DSFT0002";
+const TABLE_MAGIC: &[u8; 8] = b"DSFT0003";
+/// The table before variants: every session in it is stock's.
+const TABLE_MAGIC_V2: &[u8; 8] = b"DSFT0002";
 
 /// The byte end of every id, and the whole length, with each image span charged once, at its FIRST
 /// id: `ids` spell `text` with ONE placeholder per span, so every row of a span records the
@@ -297,6 +302,7 @@ impl SessionTable {
                 body.extend(rows.to_le_bytes());
                 body.extend(hash.to_le_bytes());
             }
+            body.extend((s.variant as u64).to_le_bytes());
         }
         let mut f = TABLE_MAGIC.to_vec();
         for v in [now, self.next_id, self.clock, n, body.len() as u64, fnv(&body)] {
@@ -347,7 +353,8 @@ impl SessionTable {
         }
         let mut f = Vec::new();
         file.read_to_end(&mut f).map_err(|e| e.to_string())?;
-        if f.len() < 56 || &f[..8] != TABLE_MAGIC {
+        let v2 = f.len() >= 8 && &f[..8] == TABLE_MAGIC_V2;
+        if f.len() < 56 || (&f[..8] != TABLE_MAGIC && !v2) {
             return Err("not a saved table".into());
         }
         let mut h = Bytes { b: &f[8..56], at: 0 };
@@ -375,9 +382,10 @@ impl SessionTable {
                 let rows = u32::from_le_bytes(r.take(4)?.try_into().unwrap());
                 spans.push((start, rows, r.u64()?));
             }
+            let variant = if v2 { 0 } else { r.u64()? };
             let Ok(text) = std::str::from_utf8(text) else { continue };
             let vocab = tok.vocab_size() as u32;
-            if id == 0 || now.saturating_sub(t_used) > max_age_s || prompt_len > text.len() || ids.iter().any(|&x| x >= vocab) {
+            if id == 0 || variant > 15 || now.saturating_sub(t_used) > max_age_s || prompt_len > text.len() || ids.iter().any(|&x| x >= vocab) {
                 continue;
             }
             // spans in order, not overlapping, each inside the ids
@@ -409,6 +417,7 @@ impl SessionTable {
                     busy: false,
                     last_used,
                     t_used,
+                    variant: variant as u8,
                 },
             );
         }
@@ -490,7 +499,13 @@ impl SessionTable {
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
     /// `finish`, `abandon` or `unplan`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
-        self.plan_inner(text, tok, threads, None)
+        self.plan_variant(text, tok, threads, 0)
+    }
+
+    /// `plan` for a request of refusal-edit variant `variant`: only that variant's sessions are matched,
+    /// continued or forked from, since another variant's KV differs from the first edited layer on.
+    pub fn plan_variant(&mut self, text: &str, tok: &Tokenizer, threads: usize, variant: u8) -> (Plan, Vec<u64>) {
+        self.plan_inner(text, tok, threads, None, variant)
     }
 
     /// The same for a prompt with images (docs/vision.md): `ids` is the prompt with every placeholder
@@ -498,7 +513,12 @@ impl SessionTable {
     /// bytes). A prefix is reused only when the images inside it are the same images, because the ids
     /// of two images of one size are identical and the text table cannot tell them apart on its own.
     pub fn plan_images(&mut self, text: &str, tok: &Tokenizer, spans: &[(u32, u32, u64)], ids: &[u32]) -> (Plan, Vec<u64>) {
-        self.plan_inner(text, tok, 1, Some((spans, ids)))
+        self.plan_images_variant(text, tok, spans, ids, 0)
+    }
+
+    /// `plan_images` for a request of `variant` (see `plan_variant`).
+    pub fn plan_images_variant(&mut self, text: &str, tok: &Tokenizer, spans: &[(u32, u32, u64)], ids: &[u32], variant: u8) -> (Plan, Vec<u64>) {
+        self.plan_inner(text, tok, 1, Some((spans, ids)), variant)
     }
 
     fn plan_inner(
@@ -507,12 +527,13 @@ impl SessionTable {
         tok: &Tokenizer,
         threads: usize,
         images: Option<(&[(u32, u32, u64)], &[u32])>,
+        variant: u8,
     ) -> (Plan, Vec<u64>) {
         self.clock += 1;
         // Deterministic prefix match: longest shared prefix, then eligible idle in-place
         // continuation, then most recently used session, then stable session ID.
         let mut top: Option<(u64, usize, bool, u64)> = None;
-        for (&id, s) in &self.sessions {
+        for (&id, s) in self.sessions.iter().filter(|(_, s)| s.variant == variant) {
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
             if n == 0 {
                 continue;
@@ -584,6 +605,7 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            variant,
         });
         s.busy = true;
         s.last_used = clock;
@@ -596,9 +618,14 @@ impl SessionTable {
     /// template control tokens and literal text of the same spelling have different token IDs).
     /// Matches sessions by longest shared token-ID prefix so control vs. plain tokens never collide.
     pub fn plan_ids(&mut self, ids: Vec<u32>) -> (Plan, Vec<u64>) {
+        self.plan_ids_variant(ids, 0)
+    }
+
+    /// `plan_ids` for a request of `variant` (see `plan_variant`).
+    pub fn plan_ids_variant(&mut self, ids: Vec<u32>, variant: u8) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize, usize, bool, u64)> = None;
-        for (&id, s) in &self.sessions {
+        for (&id, s) in self.sessions.iter().filter(|(_, s)| s.variant == variant) {
             let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
             if common == 0 {
                 continue;
@@ -645,6 +672,7 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            variant,
         });
         s.busy = true;
         s.last_used = clock;
@@ -810,6 +838,7 @@ mod tests {
                     busy: false,
                     last_used: id, // id=1 is the oldest
                     t_used: 0,
+                    variant: 0,
                 },
             );
         }
@@ -828,6 +857,7 @@ mod tests {
                 busy: true,
                 last_used: 4,
                 t_used: 0,
+                variant: 0,
             },
         );
         let released = t.evict(4, 1);
@@ -851,6 +881,7 @@ mod tests {
                 busy: true,
                 last_used: 5,
                 t_used: 0,
+                variant: 0,
             },
         );
         let released2 = t.evict(5, 0);
@@ -879,6 +910,7 @@ mod tests {
                 busy: false,
                 last_used: 1,
                 t_used: 0,
+                variant: 0,
             },
         );
         let next: Vec<u32> = (0..120).collect();
@@ -1307,6 +1339,89 @@ mod tests {
         assert_eq!(plan2.session_id, plan.session_id);
         assert_eq!(plan2.reused, plan.ids.len() + gen.len());
         assert_eq!(plan2.ids, ids2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A byte tokenizer: one id per byte, no added tokens (no model files needed).
+    fn byte_tok() -> Tokenizer {
+        let vocab: HashMap<_, _> = crate::tokenizer::bytes_to_unicode().into_iter().enumerate().map(|(id, c)| (c.to_string(), id)).collect();
+        Tokenizer::from_json(&serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": []}).to_string()).unwrap()
+    }
+
+    /// Refusal-edit variants: KV differs between variants from the first edited layer on, so an identical
+    /// prompt of another variant never continues or forks a session, and the saved table keeps them apart.
+    #[test]
+    fn variants_never_share_a_session() {
+        let tok = byte_tok();
+        let mut t = SessionTable::new(16, 1 << 20);
+        let prompt = "y".repeat(4 * MIN_SHARED);
+        let ids = tok.encode(&prompt);
+        let (stock, _) = t.plan_ids_variant(ids.clone(), 0);
+        t.finish(stock.session_id, &prompt, &stock.ids, &[], &tok);
+        // the same ids as ablit: a new session, no base
+        let (ablit, _) = t.plan_ids_variant(ids.clone(), 1);
+        assert_ne!(ablit.session_id, stock.session_id);
+        assert_eq!((ablit.base_session_id, ablit.reused), (0, 0));
+        t.finish(ablit.session_id, &prompt, &ablit.ids, &[], &tok);
+        // and as text, while ablit's own session is busy: a fork of ablit's, never of stock's
+        let (busy, _) = t.plan_variant(&prompt, &tok, 1, 1);
+        assert_eq!(busy.session_id, ablit.session_id, "its own variant's session, in place");
+        let (fork, _) = t.plan_variant(&prompt, &tok, 1, 1);
+        assert_eq!(fork.base_session_id, ablit.session_id);
+        t.unplan(fork.session_id);
+        t.unpin_fork(fork.base_session_id);
+        t.unplan(busy.session_id);
+        // derisked finds neither
+        let (der, _) = t.plan_variant(&prompt, &tok, 1, 2);
+        assert!(der.session_id != stock.session_id && der.session_id != ablit.session_id && der.base_session_id == 0 && der.reused == 0);
+        t.unplan(der.session_id);
+        // stock still continues its own in place
+        let (again, _) = t.plan(&prompt, &tok, 1);
+        assert_eq!((again.session_id, again.base_session_id), (stock.session_id, 0));
+        t.unplan(again.session_id);
+
+        // the saved table keeps the variants
+        let dir = std::env::temp_dir().join(format!("dsfront-variant-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("front.table");
+        assert_eq!(t.save(&path, 3600), Ok(2));
+        let mut u = SessionTable::new(16, 1 << 20);
+        assert_eq!(u.load(&path, &tok, 3600), Ok(2));
+        assert_eq!(u.sessions[&stock.session_id].variant, 0);
+        assert_eq!(u.sessions[&ablit.session_id].variant, 1);
+        let (a2, _) = u.plan_ids_variant(ids.clone(), 1);
+        assert_eq!((a2.session_id, a2.reused), (ablit.session_id, ids.len()));
+        u.unplan(a2.session_id);
+        // a table of before variants loads with every session stock's
+        assert_eq!(u.save(&path, 3600), Ok(2));
+        let mut b = std::fs::read(&path).unwrap();
+        b[..8].copy_from_slice(TABLE_MAGIC_V2);
+        let body_len = b.len() - 56;
+        let mut body = Vec::new();
+        let mut r = Bytes { b: &b[56..], at: 0 };
+        for _ in 0..2 {
+            let head = r.take(40).unwrap().to_vec();
+            let text_len = u64::from_le_bytes(head[32..40].try_into().unwrap()) as usize;
+            body.extend(head);
+            body.extend(r.take(text_len).unwrap());
+            let n_ids = r.u64().unwrap() as usize;
+            body.extend((n_ids as u64).to_le_bytes());
+            body.extend(r.take(4 * n_ids).unwrap());
+            let n_spans = r.u64().unwrap() as usize;
+            body.extend((n_spans as u64).to_le_bytes());
+            body.extend(r.take(16 * n_spans).unwrap());
+            r.u64().unwrap(); // the variant: absent in v2
+        }
+        assert_eq!(r.at, body_len);
+        b[40..48].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        b[48..56].copy_from_slice(&fnv(&body).to_le_bytes());
+        b.truncate(56);
+        b.extend(body);
+        std::fs::write(&path, &b).unwrap();
+        let mut w = SessionTable::new(16, 1 << 20);
+        assert_eq!(w.load(&path, &tok, 3600), Ok(2));
+        assert!(w.sessions.values().all(|s| s.variant == 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
