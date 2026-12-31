@@ -58,6 +58,8 @@ fn usage() -> ! {
       --delay-ms N              per generated token: 5
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
+      --no-grammar              do not advertise grammar support (also DSFRONT_MOCK_NO_GRAMMAR=1): a
+                                constrained request is then answered 400, as by an engine built without it
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
   dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
   dsfront tokenize <file>                             print ids of a file's text
@@ -266,6 +268,7 @@ fn mock_engine(args: &[String]) {
         delay: std::time::Duration::from_millis(parse_opt(args, "--delay-ms", 5u64)),
         prefill_tok_per_s: parse_opt(args, "--prefill-tps", 20000f64),
         max_context: parse_opt(args, "--max-context", 1048576u32),
+        grammar: !args.iter().any(|a| a == "--no-grammar") && std::env::var("DSFRONT_MOCK_NO_GRAMMAR").map_or(true, |v| v != "1"),
     };
     if let Err(e) = runtime().block_on(dsfront::mock::run(cfg)) {
         eprintln!("mock engine: {e}");

@@ -27,6 +27,16 @@ with its licence:
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.
 
+- Not vendored, fetched at build time: xgrammar v0.2.8 (https://github.com/mlc-ai/xgrammar, commit
+  97787376faee5ed8466cfad57c99855e4ce2f6aa, Apache-2.0), with the dlpack (Apache-2.0) and picojson (BSD-2-Clause)
+  sources it carries, for constrained decoding (`ds41f-4xgx10-switchless/engine/grammar/`). It is linked into
+  `dsgb10_rank` with ONE modification applied at configure time (`engine/grammar/CMakeLists.txt`): the character
+  class of JSON strings with minLength / maxLength now excludes the control characters U+0000..U+001F.
+- `ds41f-4xgx10-switchless/engine/grammar/grammar.cpp` follows the tokenizer set-up and compile settings of
+  TensorFold's `tf_grammar.cc` and `tool_grammar.zig` (MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold,
+  patch 0036, Apache-2.0); its `clean()` and the forced-text draft loop are ports of that file's `message()` and
+  `tfg_drafts()`.
+
 No model weights are included.
 
 ## This fork (pico-dgx-ds4)

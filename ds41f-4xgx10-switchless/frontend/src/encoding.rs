@@ -160,8 +160,8 @@ impl PromptBuf {
     }
 }
 
-const TOOL_CALLS_BLOCK: &str = " calls";
-const TOOL_CALL_TAG: &str = " invoke";
+pub(crate) const TOOL_CALLS_BLOCK: &str = " calls";
+pub(crate) const TOOL_CALL_TAG: &str = " invoke";
 const TOOL_PARAM_TAG: &str = " parameter";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -321,7 +321,7 @@ pub fn api_tool_name(enc: Encoding, name: &str) -> (Option<&str>, &str) {
     (None, name)
 }
 
-fn tools_from_openai_format(tools: &Value, enc: Encoding) -> Result<Vec<Value>, EncodeError> {
+pub(crate) fn tools_from_openai_format(tools: &Value, enc: Encoding) -> Result<Vec<Value>, EncodeError> {
     let arr = tools.as_array().ok_or_else(|| err("tools must be a list"))?;
     if enc == Encoding::V41 {
         return arr.iter().map(|t| get(t, "function").cloned().ok_or_else(|| err("KeyError: 'function'"))).collect();
@@ -406,6 +406,18 @@ fn all_finite_json_numbers(v: &Value) -> bool {
     }
 }
 
+/// The whitespace a constrained tool call may hold between its tags and around a `string="false"`
+/// value: xgrammar's `deepseek_v4_1_xml` style writes `[ \n\r\t]*` there (docs/protocol.md,
+/// "Constrained decoding"). The model's own spelling, and the encoding's, is one `\n`.
+const DSML_WS: [char; 4] = [' ', '\n', '\r', '\t'];
+
+/// The text between two tags of a tool-call block: the `>` that closes the first, then whitespace.
+/// encoding.py takes exactly `>\n`; any run of DSML_WS is taken, so that every call a grammar allows
+/// is read.
+fn is_tag_gap(s: &str) -> bool {
+    s.strip_prefix('>').map_or(false, |rest| rest.trim_start_matches(DSML_WS).is_empty())
+}
+
 /// Format a DSML parameter value as JSON.
 /// - `"true"`: JSON string.
 /// - `"false"`: raw JSON text as written by the model.
@@ -413,7 +425,8 @@ fn all_finite_json_numbers(v: &Value) -> bool {
 fn format_param_value(flag: &str, value: &str) -> String {
     match flag {
         "true" => to_json(&Value::String(value.to_string())),
-        "false" => value.to_string(),
+        // JSON whitespace around the value is not part of it (the grammar allows it there)
+        "false" => value.trim_matches(DSML_WS).to_string(),
         _ => match serde_json::from_str::<Value>(value) {
             Ok(v) if all_finite_json_numbers(&v) => to_json(&v),
             _ => to_json(&Value::String(value.to_string())),
@@ -1167,14 +1180,13 @@ fn py_isspace(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
 }
 
-/// `^\s*name="(.*?)">\n$` with DOTALL.
+/// `^\s*name="(.*?)">[ \n\r\t]*$` with DOTALL (encoding.py: `">\n$`; see `is_tag_gap`).
 fn match_tool_name(s: &str) -> Option<String> {
     let t = s.trim_start_matches(py_isspace);
     let rest = t.strip_prefix("name=\"")?;
     let mut from = 0;
-    while let Some(p) = rest[from..].find("\">\n") {
-        let end = from + p + 3;
-        if end == rest.len() || (end + 1 == rest.len() && rest.ends_with('\n')) {
+    while let Some(p) = rest[from..].find("\">") {
+        if rest[from + p + 2..].trim_start_matches(DSML_WS).is_empty() {
             return Some(rest[..from + p].to_string());
         }
         from += p + 1;
@@ -1239,7 +1251,7 @@ fn parse_tool_calls(mut index: usize, text: &str) -> Result<(usize, Option<Strin
     while index < text.len() {
         let (i, between, s) = read_until_stop(index, text, &[&call_start, &calls_end]);
         index = i;
-        if between != ">\n" {
+        if !is_tag_gap(between) {
             return Err(err(format!("Tool call format error: expected '>\\n' but got '{between}'")));
         }
         stop = s.map(str::to_string);
@@ -1265,7 +1277,7 @@ fn parse_tool_calls(mut index: usize, text: &str) -> Result<(usize, Option<Strin
             let (i, c, s) = read_until_stop(index, text, &[&param_start, &call_end]);
             index = i;
             stop = s.map(str::to_string);
-            if c != ">\n" {
+            if !is_tag_gap(c) {
                 return Err(err(format!("Parameter format error: expected '>\\n' but got '{c}'")));
             }
         }
@@ -1944,18 +1956,15 @@ impl StreamParser {
         Ok(None)
     }
 
-    /// Text between the parse position and a stop must be exactly ">\n". While the stop has not
-    /// arrived, false once that can no longer happen.
+    /// Text between the parse position and a stop must be ">" and whitespace (`is_tag_gap`). While the
+    /// stop has not arrived, false once that can no longer happen.
     fn gap_can_be_ok(&self, stops: &[&str]) -> bool {
         let gap = &self.buf[self.pos..];
-        let n = gap.len().min(2);
-        if gap.as_bytes()[..n] != b">\n"[..n] {
-            return false;
-        }
-        if n < 2 {
+        let Some(rest) = gap.strip_prefix('>') else { return gap.is_empty() };
+        let after = rest.trim_start_matches(DSML_WS);
+        if after.is_empty() {
             return true;
         }
-        let after = &gap[2..];
         if stops.iter().any(|s| s.starts_with(after) || after.starts_with(s)) {
             return true;
         }
@@ -2132,7 +2141,7 @@ impl StreamParser {
                     let stops = [self.spelling.call_start, self.spelling.calls_end];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
-                            if &self.buf[self.pos..p] != ">\n" {
+                            if !is_tag_gap(&self.buf[self.pos..p]) {
                                 self.fail(out);
                                 continue;
                             }
@@ -2384,7 +2393,7 @@ impl StreamParser {
                     }
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
-                            if &self.buf[self.pos..p] != ">\n" {
+                            if !is_tag_gap(&self.buf[self.pos..p]) {
                                 if self.call_open {
                                     self.abort_open_call();
                                     return;
@@ -2637,6 +2646,84 @@ mod tests {
         assert_eq!(parsed["path"], "/tmp/a.py");
         assert_eq!(parsed["content"], "def f(x):\n    return \"hi\" + str(x)\n");
         assert_eq!(parsed["count"], 3);
+    }
+
+    /// Constrained decoding: xgrammar's `deepseek_v4_1_xml` style allows `[ \n\r\t]*` between the tags of
+    /// a call and around a `string="false"` value. Every such spelling is read as the canonical one is,
+    /// whole, streamed in pieces, and by the completion parser; a `string="true"` value keeps its
+    /// whitespace, which is content.
+    #[test]
+    fn tool_calls_with_the_whitespace_a_grammar_allows() {
+        let block = |after_name: &str, between: &str, before_close: &str, after_invoke: &str, pad: &str| {
+            format!(
+                "Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">{after_name}\
+                 <｜DSML｜ parameter name=\"city\" string=\"true\"> New York\n</｜DSML｜ parameter>{between}\
+                 <｜DSML｜ parameter name=\"days\" string=\"false\">{pad}3{pad}</｜DSML｜ parameter>{between}\
+                 <｜DSML｜ parameter name=\"opts\" string=\"false\">{pad}{{\"units\": \"c\"}}{pad}</｜DSML｜ parameter>{before_close}\
+                 </｜DSML｜ invoke>{after_invoke}<｜DSML｜ invoke name=\"get_time\">{after_name}</｜DSML｜ invoke>{after_invoke}</｜DSML｜ calls>"
+            )
+        };
+        let canonical = block("\n", "\n", "\n", "\n", "");
+        let variants = [
+            ("no newline between parameters", block("\n", "", "\n", "\n", "")),
+            ("two newlines between parameters", block("\n", "\n\n", "\n", "\n", "")),
+            ("a space between parameters", block("\n", " ", "\n", "\n", "")),
+            ("a tab between parameters", block("\n", "\t", "\n", "\n", "")),
+            ("no newline before </invoke>", block("\n", "\n", "", "\n", "")),
+            ("a padded string=false value", block("\n", "\n", "\n", "\n", " ")),
+            ("a value padded with line breaks and tabs", block("\n", "\n", "\n", "\n", "\r\n\t")),
+            ("nothing after the invoke opener", block("", "\n", "\n", "\n", "")),
+            ("a blank line after the invoke opener", block("\n\n", "\n", "\n", "\n", "")),
+            ("spaces after the invoke opener", block("\n  ", "\n", "\n", "\n", "")),
+            ("nothing after </invoke>", block("\n", "\n", "\n", "", "")),
+            ("a blank line after </invoke>", block("\n", "\n", "\n", "\n\n", "")),
+            ("no whitespace anywhere", block("", "", "", "", "")),
+            ("whitespace everywhere", block(" \n", "\r\n\t", "\n \n", "\n\t", "  ")),
+        ];
+        let args0 = "{\"city\": \" New York\\n\", \"days\": 3, \"opts\": {\"units\": \"c\"}}";
+        let whole = vec![
+            Delta::Content("Checking.".into()),
+            Delta::ToolCall(0, "get_weather".into(), args0.into()),
+            Delta::ToolCall(1, "get_time".into(), "{}".into()),
+        ];
+        // what a parser makes of `text` fed `n` characters at a time; incremental deltas put together
+        let run = |text: &str, stream_tools: bool, n: usize| {
+            let mut p = StreamParser::build(ThinkingMode::Chat, true, false, false, stream_tools);
+            let mut deltas = Vec::new();
+            for piece in text.chars().collect::<Vec<_>>().chunks(n) {
+                p.push(&piece.iter().collect::<String>(), &mut deltas);
+            }
+            p.finish(&mut deltas);
+            assert!(!p.had_incomplete_tool_call());
+            let mut out: Vec<Delta> = Vec::new();
+            for d in deltas {
+                match (out.last_mut(), d) {
+                    (Some(Delta::Content(a)), Delta::Content(b)) => a.push_str(&b),
+                    (_, Delta::ToolCallStart(i, name)) => out.push(Delta::ToolCall(i, name, String::new())),
+                    (Some(Delta::ToolCall(i, _, args)), Delta::ToolCallArgs(j, frag)) if *i == j => args.push_str(&frag),
+                    (Some(Delta::ToolCall(i, _, _)), Delta::ToolCallEnd(j)) if *i == j => {}
+                    (_, d) => out.push(d),
+                }
+            }
+            out
+        };
+        // the canonical spelling is read as it always was, and every variant as the canonical one
+        assert_eq!(run(&canonical, false, usize::MAX), whole);
+        for (what, text) in std::iter::once(("canonical", canonical.clone())).chain(variants) {
+            for n in [usize::MAX, 1, 2, 3, 7, 16] {
+                assert_eq!(run(&text, false, n), whole, "{what}, {n} characters at a time");
+                assert_eq!(run(&text, true, n), whole, "{what}, streamed tool calls, {n} characters at a time");
+            }
+            let parsed = parse_message_from_completion_text(&format!("{text}{EOS}"), ThinkingMode::Chat, Encoding::V41).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(parsed.content, "Checking.", "{what}");
+            assert_eq!(parsed.tool_calls, vec![("get_weather".to_string(), args0.to_string()), ("get_time".to_string(), "{}".to_string())], "{what}");
+        }
+        // anything else between the tags is still not a tool call
+        for bad in [canonical.replace("</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\"", "</｜DSML｜ parameter>,\n<｜DSML｜ parameter name=\"days\""), canonical.replace("</｜DSML｜ invoke>\n<", "</｜DSML｜ invoke> x\n<")] {
+            assert_ne!(bad, canonical);
+            assert!(parse_message_from_completion_text(&format!("{bad}{EOS}"), ThinkingMode::Chat, Encoding::V41).is_err());
+            assert!(!run(&bad, false, 1).contains(&whole[2]), "{bad:?}");
+        }
     }
 
     #[test]

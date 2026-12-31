@@ -122,6 +122,7 @@ fi
 : "${END_EARLY:=1}"                 # 1 = send DONE on the step a request finishes (DSGB10_END_EARLY=1, lossless)
 : "${LOW_POWER_WAITS:=0}"           # 1 = the engine's busy host threads wait in WFET between polls instead of spinning (same tokens, cooler CPU)
 : "${COPY_DRAFTS:=1}"
+: "${GRAMMAR:=1}"                   # 1 = constrained decoding (structured output, forced tool calls; docs/structured-output.md); 0 = off (the engine then refuses such requests with HTTP 400)
 : "${GSAMPLE:=2}"
 : "${GCOUPLE:=0}"
 : "${CF_MLP_FILE:=~/cfmlp_cml.bin}"

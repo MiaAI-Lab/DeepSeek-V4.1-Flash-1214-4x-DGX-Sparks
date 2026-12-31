@@ -68,6 +68,7 @@ def metrics():
             "# TYPE tensorfold:context_tokens gauge",
             "# TYPE tensorfold:session_table_sessions gauge",
             "# TYPE tensorfold:session_table_tokens gauge",
+            "# TYPE tensorfold:constrained_requests_total counter",
             "# TYPE tensorfold:max_context_tokens gauge",
         }, f"unexpected Prometheus types: {types}"
         return {name.removeprefix("tensorfold:"): float(value)

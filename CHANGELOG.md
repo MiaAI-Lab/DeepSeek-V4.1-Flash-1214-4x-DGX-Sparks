@@ -2,6 +2,18 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased
+
+- **Constrained decoding: structured output and forced tool calls ([`docs/structured-output.md`](ds41f-4xgx10-switchless/docs/structured-output.md)). Not yet run on hardware: see [the runbook](ds41f-4xgx10-switchless/docs/structured-output-hardware-test.md).**
+  - OpenAI `response_format` (`json_schema`, `json_object`, and `regex` / `grammar` as extensions), `tool_choice` `required` / named, `parallel_tool_calls: false`, strict tools under `auto`; Anthropic `tool_choice` `any` / `tool`, `disable_parallel_tool_use`, `output_config.format`. The schema is also pasted into the prompt.
+  - Enforced by a grammar mask inside the sampler on every rank (xgrammar v0.2.8, mirrored matchers, no per-step traffic), as a skip predicate; drafts stay on (the host masks each verify row from the grammar state after the drafts before it) and the certified head selects its blocks over the allowed tokens.
+  - Protocol: SUBMIT flag 4096 (`kFlagGrammar`, bit 12: clear of #71's `kFlagImagesSparse` 32 and v1.10's burst hint in bits 6..7) with a grammar section, a features word in HELLO_ENGINE after the name (#71's capability bits stay in `FrameHeader::reserved`), DONE reasons `GrammarError` 6 and `GrammarInvalid` 7 (after `NeedImages` 5). The ranks' startup exchange changed (`kServerProtocol` 9 / 10 for TP=4 / TP=8): all ranks must run the same build.
+  - A request with a grammar is not paired or packed with other cold prompts (v1.10's batched prefill head samples them in one step): its prompt is prefilled alone. Other requests are unaffected.
+  - New settings: `GRAMMAR` (default 1), `DSGB10_GRAMMAR_THREADS`, `DSGB10_GRAMMAR_FORCE`, `DSGB10_GRAMMAR_CHECK`, `DSGB10_GRAMMAR_LOG`; the engine reads `tokenizer.json` beside its binary (installed by the service) or `--tokenizer`.
+  - The DSML stream parser now accepts the whitespace xgrammar's tool-call grammar allows between parameters and around non-string values.
+  - The build fetches xgrammar from GitHub at configure time.
+  - `tool_choice: "none"` (and Anthropic's `{"type": "none"}`) without a `response_format` sends a free-text grammar (`[\s\S]*`), under which `｜DSML｜` cannot be sampled: the model writes text where it would have opened a call the parser then dropped, leaving an empty reply. The tools stay in the prompt. Not a constraint: sent only to an engine with grammar support, never a 400. `/metrics` counts these as `tensorfold:tool_calls_masked_requests_total`. Such a request is not paired or packed (above).
+
 ## v1.10 (2026-12-30)
 
 - **Strictly lossless TP=8 & TP=4 `v19–v24` prefill, prompt-packing, and decode optimizations (`73fb1d4`..`84fbfc6`):**

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "comm/collectives.h"
+#include "grammar/mask.h"
 #include "model/config.h"
 
 namespace model::ops {
@@ -110,10 +111,19 @@ struct StepIn {
   uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
   uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
   uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
+  // Grammar masks (docs/structured-output.md; grammar/mask.h). Independent of every other field: the forward pass
+  // never reads them, only the certified head's selection and the sampler do. The per-row table (which row is
+  // constrained, and by which mask) is NOT here: a verify step's rows are the device's choice, made after the host
+  // wrote this struct, so the table is in the step's mask slot (MaskHdr::row), written once the rows are known.
+  uint32_t mask_slot;  // the step's slot of the mask ring (step % grammar::kMaskSlots)
+  uint32_t mask_seq;   // MaskHdr::seq that says the slot is the step's (step + 1): the sampler waits for it
+  uint8_t any_masked;  // 0: no row of the step is constrained: nothing waits, no mask is read (today's step)
+  uint8_t mask_pad_[3];
   // Live compressed KV and index keys can move between commands. Ring buffers,
   // compressor carries and the drafter continue to index by slot / sess_slot.
   int32_t kv_slot[kMaxRows];
 };
+static_assert(grammar::kMaskSlots == kInSlots, "a mask slot per StepIn slot");
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // Fixed mode uses the original slot table. Do not transfer the optional tail.
 constexpr int kFixedStepWords = offsetof(StepIn, kv_slot) / 4;
@@ -132,7 +142,9 @@ struct SampleRow {
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
   uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
 };
-enum : uint32_t { kSampApprox = 1, kSampNumerical = 2 };
+// kSampMaskEmpty (with kSampNumerical): the row's grammar mask allowed no token (a grammar dead end the host did not
+// catch): the request ends with a grammar error, not a numerical one.
+enum : uint32_t { kSampApprox = 1, kSampNumerical = 2, kSampMaskEmpty = 4 };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
@@ -218,15 +230,56 @@ struct ExactSample {
   bool has_hexact = false;
 };
 
+// Grammar masks (docs/structured-output.md): the mask ring the host's matchers fill (pinned host memory the device
+// reads in place) for the sampler and the certified head. A REQUIRED argument of every sampling entry point, so that
+// no capture site can leave it out; default-constructed (hdr == nullptr) it means the engine runs without grammar
+// support (DSGB10_GRAMMAR=0) and nothing is read.
+// Sampling under a mask (the contract): logits -> temperature -> MASK (a token the mask does not allow is never read
+// into the max, the partition sum, the Gumbel argmax or the candidates: a skip predicate, as the certified head's
+// pruned blocks; no logit is ever overwritten) -> top-k -> top-p over the allowed tokens -> the draw (greedy argmax,
+// or Gumbel-max / one uniform with the (seed, position) noise of the unmasked sampler). Logprobs and top logprobs are
+// the masked, renormalised distribution's. A row whose StepIn::any_masked is 0 or whose MaskHdr::row is -1 runs
+// exactly the arithmetic of before.
+struct MaskStall {  // per rank, pinned: the sampler's waits for a step's masks
+  uint64_t steps;    // steps that had masks to wait for
+  uint64_t stalled;  // of them, steps whose masks were not there yet when the sampler started
+  uint64_t spins;    // their polls (~0.1 us each plus the load), summed
+};
+struct GrammarMask {
+  const grammar::MaskHdr* hdr = nullptr;  // [grammar::kMaskSlots]
+  const uint32_t* bits = nullptr;         // [grammar::kMaskSlots][kMaxRows][grammar::kMaskWords]
+  grammar::MaskCheck* chk = nullptr;      // [kOutSlots], DSGB10_GRAMMAR_CHECK=1 only
+  MaskStall* stall = nullptr;
+};
+#ifdef __CUDACC__
+// Row b's mask (kMaskWords words, global token ids), or nullptr when the row is unconstrained.
+__device__ __forceinline__ const uint32_t* mask_row(const GrammarMask& gm, const StepIn* in, int b) {
+  if (!gm.hdr || !in->any_masked) return nullptr;
+  const uint32_t slot = in->mask_slot % grammar::kMaskSlots;
+  const int mr = gm.hdr[slot].row[b];
+  if (mr < 0 || mr >= kMaxRows) return nullptr;
+  return gm.bits + ((size_t)slot * kMaxRows + mr) * grammar::kMaskWords;
+}
+// The 4 mask bits of float4 i of a rank's slice (mw: the row's words from the slice's first; nullptr: all allowed).
+__device__ __forceinline__ uint32_t mask_nib(const uint32_t* mw, int i) {
+  return mw ? (mw[i >> 3] >> ((i & 7) * 4)) & 0xFu : 0xFu;
+}
+__device__ __forceinline__ bool mask_ok(const uint32_t* mw, int id) {
+  return !mw || ((mw[id >> 5] >> (id & 31)) & 1u);
+}
+#endif
+
 // kLowRows, a batch graph's kMaxRows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
-            SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
+            SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, GrammarMask gm, SpecState* ss = nullptr,
             int max_rows = kDecodeRows, CertSample cert = {}, ExactSample exact = {});
 
 // Full-vocab exact 192-bit recovery for rows flagged in exact.mask; gathers flagged rows into lgath
-// (at least kVocab floats), recomputes exact top-k / top-p / top-logprobs, and finalizes the step.
+// (at least kVocab floats), recomputes exact top-k / top-p / top-logprobs, and finalizes the step. A masked row is
+// recovered over its allowed tokens only (the full mask: every rank holds it).
 void sample_exact_recover(const comm::DevChannel& ch, const float* logits, float* lgath, const StepIn* in,
-                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s);
+                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s,
+                          GrammarMask gm);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);

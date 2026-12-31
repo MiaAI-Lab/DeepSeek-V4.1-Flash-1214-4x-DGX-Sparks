@@ -28,3 +28,8 @@ add_executable(live_kv_test tests/live_kv_test.cpp live_kv.cpp)
 target_include_directories(live_kv_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 add_executable(kv_alias_test tests/kv_alias_test.cu)
 target_link_libraries(kv_alias_test dsmodel)
+
+# Grammar masks (docs/structured-output.md): the sampler under masks against the CPU reference, on the ring
+# (engine/comm/run4.sh build/model/mask_tests). Hardware only.
+add_executable(mask_tests tests/mask_tests.cu)
+target_link_libraries(mask_tests dsmodel)

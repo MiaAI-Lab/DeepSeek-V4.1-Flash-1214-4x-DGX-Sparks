@@ -141,6 +141,10 @@ pub struct App {
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
     context_tokens: Arc<AtomicU64>,
+    /// constrained decoding: requests sent to the engine with a grammar, by its kind
+    constrained: [AtomicU64; crate::protocol::GRAMMAR_KIND_NAMES.len()],
+    /// `tool_choice: "none"` requests sent with the no-calls grammar (Prepared::no_calls)
+    no_calls: AtomicU64,
 }
 
 impl App {
@@ -175,7 +179,17 @@ impl App {
             counter: AtomicU64::new(0),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
+            constrained: Default::default(),
+            no_calls: AtomicU64::new(0),
         })
+    }
+
+    fn count_constrained(&self, p: &Prepared, sent: &Option<crate::protocol::GrammarSpec>) {
+        if let Some(c) = p.grammar.as_ref().and_then(|g| self.constrained.get(g.kind as usize)) {
+            c.fetch_add(1, Ordering::Relaxed);
+        } else if sent.is_some() {
+            self.no_calls.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -470,6 +484,16 @@ tensorfold:request_decode_seconds_count {}\n\
             refused[level as usize]
         ));
     }
+    // constrained decoding: requests sent to the engine with a grammar, by the grammar's kind
+    body.push_str("# TYPE tensorfold:constrained_requests_total counter\n");
+    for (kind, n) in crate::protocol::GRAMMAR_KIND_NAMES.iter().zip(&app.constrained).skip(1) {
+        body.push_str(&format!("tensorfold:constrained_requests_total{{kind=\"{kind}\"}} {}\n", n.load(Ordering::Relaxed)));
+    }
+    // tool_choice "none" sent with the no-calls grammar (not a constraint: not counted above)
+    body.push_str(&format!(
+        "# TYPE tensorfold:tool_calls_masked_requests_total counter\ntensorfold:tool_calls_masked_requests_total {}\n",
+        app.no_calls.load(Ordering::Relaxed)
+    ));
     // the context window from the engine's HELLO: absent while it is not connected, so a scraper
     // shows no value rather than a zero denominator
     if let Some(info) = app.engine.info() {
@@ -528,6 +552,12 @@ pub struct Prepared {
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
+    /// constrained decoding: the grammar the reply is held to (`response_format`, a forced or strict
+    /// tool call), sent with the SUBMIT; None for a free reply
+    pub grammar: Option<crate::protocol::GrammarSpec>,
+    /// `tool_choice: "none"` (grammar.rs `Plan::no_calls`): free text that cannot open a tool call, sent
+    /// with the SUBMIT in place of `grammar` to an engine that takes grammars; not a constraint
+    pub no_calls: Option<crate::protocol::GrammarSpec>,
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -748,16 +778,27 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     // tools, hosted on a leading system message. Under `tool_choice: "none"` we keep the tool
     // definitions rendered in the prompt so KV prefix cache stays hot across turns, and strip any
     // emitted DSML tool-call blocks in StreamParser (`suppress_tools: true`).
-    let tool_choice_none = r.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools: Vec<Value> = match r.get("tools") {
         Some(Value::Array(ts)) if !ts.is_empty() => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
         _ => Vec::new(),
     };
+    // constrained decoding (grammar.rs): what response_format and tool_choice hold the reply to
+    let constraints = crate::grammar::plan(r, &tools, cfg.encoding)?;
+    let tool_choice_none = constraints.choice == crate::grammar::ToolChoice::None;
     if !tools.is_empty() {
         if messages[0]["role"] != "system" {
             messages.insert(0, json!({"role": "system", "content": ""}));
         }
         messages[0].as_object_mut().unwrap().insert("tools".into(), Value::Array(tools.clone()));
+    }
+    // The schema goes into the prompt where DeepSeek's encoding writes it: on the leading system
+    // message, after the tools ("## Response Format", encoding.py). The grammar makes the reply valid;
+    // this tells the model what it is writing. A request without response_format renders as before.
+    if let Some(format) = constraints.prompt_format {
+        if messages[0]["role"] != "system" {
+            messages.insert(0, json!({"role": "system", "content": ""}));
+        }
+        messages[0].as_object_mut().unwrap().insert("response_format".into(), format);
     }
 
     // Thinking and effort. A request that sends what it sent before is answered as before:
@@ -802,6 +843,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     let prompt = encoded.text;
     let special_spans = encoded.special_spans;
+    // a reply that starts inside reasoning is free until `</think>`; the grammar holds from there
+    let after_think = |mut g: crate::protocol::GrammarSpec| {
+        if prompt.ends_with(crate::encoding::THINK_START) {
+            g.flags |= crate::protocol::GRAMMAR_AFTER_THINK;
+        }
+        g
+    };
+    let grammar = constraints.spec.map(after_think);
+    let no_calls = constraints.no_calls.map(after_think);
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -873,6 +923,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
         images,
         rows_held: None,
+        grammar,
+        no_calls,
     })
 }
 
@@ -883,14 +935,18 @@ pub(crate) enum Finish {
     Stop,
     Length,
     ToolCalls,
+    /// constrained decoding: the grammar reached a dead end mid-reply (DONE `GRAMMAR_ERROR`); what was
+    /// generated until then is the answer
+    Error,
 }
 
 impl Finish {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Finish::Stop => "stop",
             Finish::Length => "length",
             Finish::ToolCalls => "tool_calls",
+            Finish::Error => "error",
         }
     }
 }
@@ -1039,6 +1095,10 @@ pub(crate) struct Gen {
     sparse_fallback: Option<SparseImageFallback>,
     submitted: bool,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
+    /// constrained decoding: the engine's first frame, taken by `first_frame` before anything was answered
+    peeked: Option<EngineEvent>,
+    /// constrained decoding: the request carries a grammar
+    constrained: bool,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
     stop_in_bytes: usize,
@@ -1073,9 +1133,12 @@ impl Gen {
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
         loop {
-            let ev = match self.rx.recv().await {
+            let ev = match self.peeked.take() {
                 Some(ev) => ev,
-                None => return Some(Err("engine stream ended".into())),
+                None => match self.rx.recv().await {
+                    Some(ev) => ev,
+                    None => return Some(Err("engine stream ended".into())),
+                },
             };
             match ev {
                 EngineEvent::Tokens(t) => {
@@ -1217,10 +1280,20 @@ impl Gen {
                     self.done = true;
                     // the engine is done with it: its tokens leave the in-flight context now
                     self.context.take();
-                    if d.reason == DoneReason::Error || d.reason == DoneReason::NeedImages {
+                    // GRAMMAR_INVALID is answered by `first_frame`; one that gets here is an error like any other
+                    if matches!(d.reason, DoneReason::Error | DoneReason::NeedImages | DoneReason::GrammarInvalid) {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
+                    }
+                    let grammar_error = d.reason == DoneReason::GrammarError;
+                    if grammar_error {
+                        eprintln!(
+                            "req {}: grammar error after {} tokens: {}",
+                            self.req_id,
+                            self.ids.len(),
+                            if d.error.is_empty() { "the grammar allows no token here" } else { &d.error }
+                        );
                     }
                     if self.stopped.is_none() {
                         self.flush(out);
@@ -1233,7 +1306,16 @@ impl Gen {
                         self.app.engine.release(self.session_id);
                         return Some(Err("repetition loop interrupted an incomplete tool call".into()));
                     }
-                    let finish = if self.parser.tool_calls_seen() > 0 {
+                    // A constrained reply that the engine cut (max_tokens, the context), or the loop guard
+                    // did, is not complete, whatever was parsed out of it so far: "length", never "stop"
+                    // or "tool_calls". (A stop string of the client's is its own wish: "stop".)
+                    let cut = self.constrained
+                        && (self.loop_aborted || self.stopped.is_none() && matches!(d.reason, DoneReason::Length | DoneReason::Context));
+                    let finish = if grammar_error {
+                        Finish::Error
+                    } else if cut {
+                        Finish::Length
+                    } else if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
                         f
@@ -1248,19 +1330,25 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    let evicted = self.app.sessions.lock().unwrap().finish_images_meta(
-                        self.session_id,
-                        &self.prompt_text,
-                        &self.prompt_ids,
-                        &self.spans,
-                        &self.img_fps,
-                        self.img_adaptive,
-                        self.img_max_rows,
-                        &self.ids,
-                        &self.app.tok,
-                    );
-                    for s in evicted {
-                        self.app.engine.release(s);
+                    if grammar_error {
+                        // the session ends where the matcher failed: not a state to continue from
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                    } else {
+                        let evicted = self.app.sessions.lock().unwrap().finish_images_meta(
+                            self.session_id,
+                            &self.prompt_text,
+                            &self.prompt_ids,
+                            &self.spans,
+                            &self.img_fps,
+                            self.img_adaptive,
+                            self.img_max_rows,
+                            &self.ids,
+                            &self.app.tok,
+                        );
+                        for s in evicted {
+                            self.app.engine.release(s);
+                        }
                     }
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
@@ -1298,6 +1386,28 @@ impl Gen {
                     let stop_sequence = if finish == Finish::Stop { self.stopper.matched().map(str::to_string) } else { None };
                     return Some(Ok(End { finish, usage, stop_sequence }));
                 }
+            }
+        }
+    }
+
+    /// Constrained decoding: wait for the engine's first frame before anything is answered. Rank 0
+    /// compiles the grammar before it generates, and a spec its compiler refuses comes back as DONE
+    /// `GRAMMAR_INVALID` with no token: the request's fault, a 400 with the compiler's text, which a
+    /// stream can only be given while its status is still unsent. Any other frame is kept for `next`.
+    pub(crate) async fn first_frame(&mut self) -> Result<(), ApiError> {
+        match self.rx.recv().await {
+            Some(EngineEvent::Done(d)) if d.reason == DoneReason::GrammarInvalid => {
+                self.done = true;
+                self.context.take();
+                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                self.app.engine.release(self.session_id);
+                eprintln!("req {}: grammar refused by the engine: {}", self.req_id, d.error);
+                let why = if d.error.is_empty() { "no reason given".to_string() } else { d.error };
+                Err(ApiError::bad_request(format!("the engine's grammar compiler refused this request's schema: {why}")))
+            }
+            ev => {
+                self.peeked = ev; // the end of the stream (None) is `next`'s to report
+                Ok(())
             }
         }
     }
@@ -1423,11 +1533,22 @@ impl Drop for PlanGuard {
     }
 }
 
+/// The grammar a request's SUBMIT carries: its constraint, else (tool_choice "none") the no-calls
+/// grammar when the engine takes grammars.
+fn sent_grammar(p: &Prepared, info: &crate::protocol::HelloEngine) -> Option<crate::protocol::GrammarSpec> {
+    p.grammar.clone().or_else(|| p.no_calls.clone().filter(|_| info.features & crate::protocol::FEATURE_GRAMMAR != 0))
+}
+
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    // constrained decoding: a constraint is enforced or refused, never dropped
+    if p.grammar.is_some() && info.features & crate::protocol::FEATURE_GRAMMAR == 0 {
+        return Err(ApiError::bad_request("structured output not supported by this engine build"));
+    }
+    let grammar = sent_grammar(p, &info);
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
@@ -1505,17 +1626,20 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
-            | (burst_hint << crate::protocol::FLAG_BURST_SHIFT),
+            | (burst_hint << crate::protocol::FLAG_BURST_SHIFT)
+            | if grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 },
         n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
         images: None,
         prediction,
+        grammar: grammar.clone(),
     };
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
+            app.count_constrained(p, &grammar);
             x
         }
         Err(e) => {
@@ -1540,6 +1664,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         sparse_fallback: None,
         submitted: true,
         rx,
+        peeked: None,
+        constrained: p.grammar.is_some(),
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         stop_in_bytes: 0,
@@ -1573,6 +1699,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// `plan_images`). A reused prefix is already in the engine's state; the spans it does not cover are
 /// injected as before.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
+    let grammar = sent_grammar(p, &info);
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let map_vision_err = |e: String| {
         if crate::vision::is_request_error(&e) {
@@ -1701,7 +1828,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     let base_flags = FLAG_KEEP
         | if p.seed.is_some() { FLAG_SEED } else { 0 }
-        | if p.logprobs { FLAG_LOGPROBS } else { 0 };
+        | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+        | if grammar.is_some() { crate::protocol::FLAG_GRAMMAR } else { 0 };
     let (flags, images_part) = build_image_part(&starts, &rows, &hashes, skipped, suffix_enc, base_flags);
     let submit_template = Submit {
         req_id: 0,
@@ -1719,10 +1847,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prompt: Vec::new(),
         images: None,
         prediction: Vec::new(),
+        grammar: grammar.clone(),
     };
     let submit = Submit { prompt: plan.ids.clone(), images: Some(images_part), ..submit_template.clone() };
     let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
+        Ok(x) => {
+            app.count_constrained(p, &grammar);
+            x
+        }
         Err(e) => {
             drop(guard);
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
@@ -1765,6 +1897,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         sparse_fallback: fallback,
         submitted: true,
         rx,
+        peeked: None,
+        constrained: p.grammar.is_some(),
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         stop_in_bytes: 0,
@@ -1829,11 +1963,23 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     // stream that has to wait starts at once and carries comments meanwhile, so that its client's
     // timeout sees bytes; refused, it ends with an error event. Anything else waits here, refused with
     // 503 and Retry-After.
-    if p.stream && !app.gate.open(app.engine.info().is_some()) {
+    // A constrained stream does not start early: its status waits for the engine's verdict on the
+    // grammar (`start_checked`), so it waits here like an answer that is not streamed.
+    if p.stream && p.grammar.is_none() && !app.gate.open(app.engine.info().is_some()) {
         return Ok(Admitted { p, req, pass: None, received_at });
     }
     let pass = app.gate.enter(&app.engine).await.map_err(refused)?;
     Ok(Admitted { p, req, pass: Some(pass), received_at })
+}
+
+/// `start`, and for a constrained request the engine's first frame (`Gen::first_frame`): what can
+/// still be answered with a status. A free request is started as before.
+pub(crate) async fn start_checked(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
+    let mut gen = start(app, p, pass, received_at).await?;
+    if p.grammar.is_some() {
+        gen.first_frame().await?;
+    }
+    Ok(gen)
 }
 
 /// A non-streamed answer: everything the model said, and how it ended.
@@ -1878,9 +2024,18 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
     };
     if p.stream {
         let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
-        return stream(app, p, req, pass, received_at, wire);
+        // a constrained stream is started here, while a refused grammar can still be a 400
+        let (pass, started) = if p.grammar.is_some() {
+            match start_checked(&app, &p, pass.expect("a constrained stream has passed the gate"), received_at).await {
+                Ok(g) => (None, Some(g)),
+                Err(e) => return e.response(),
+            }
+        } else {
+            (pass, None)
+        };
+        return stream(app, p, req, pass, started, received_at, wire);
     }
-    let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
+    let mut gen = match start_checked(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
         Ok(g) => g,
         Err(e) => return e.response(),
     };
@@ -2024,42 +2179,48 @@ fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
 /// at once with a comment saying why, and a refusal (the hold limit, a shutdown) is its error event.
 /// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
 /// for a long prefill).
-pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, received_at: Instant, mut wire: W) -> Response {
+pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>, started: Option<Gen>, received_at: Instant, mut wire: W) -> Response {
     let keep_alive = wire.keep_alive();
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
-        let pass = match pass {
-            Some(pass) => pass,
+        // `started`: a constrained request, begun by its route (`start_checked`) before this answer
+        let mut gen = match started {
+            Some(gen) => gen,
             None => {
-                let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
-                let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
-                if tx.send(Event::default().comment(note)).await.is_err() {
-                    return;
-                }
+                let pass = match pass {
+                    Some(pass) => pass,
+                    None => {
+                        let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
+                        let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
+                        if tx.send(Event::default().comment(note)).await.is_err() {
+                            return;
+                        }
+                        tokio::select! {
+                            r = app.gate.enter(&app.engine) => match r {
+                                Ok(pass) => pass,
+                                Err(r) => {
+                                    send_all(&tx, wire.error(&refused(r))).await;
+                                    return;
+                                }
+                            },
+                            _ = tx.closed() => return, // the client went away: counted out at the gate
+                        }
+                    }
+                };
+                // Dropping start stops waiting for the encoder. It cannot interrupt work already
+                // running there or a synchronous engine submit. After submit, Gen owns cancellation.
                 tokio::select! {
-                    r = app.gate.enter(&app.engine) => match r {
-                        Ok(pass) => pass,
-                        Err(r) => {
-                            send_all(&tx, wire.error(&refused(r))).await;
+                    biased;
+                    _ = tx.closed() => return,
+                    r = start(&app, &p, pass, received_at) => match r {
+                        Ok(g) => g,
+                        Err(e) => {
+                            send_all(&tx, wire.error(&e)).await;
                             return;
                         }
                     },
-                    _ = tx.closed() => return, // the client went away: counted out at the gate
                 }
             }
-        };
-        // Dropping start stops waiting for the encoder. It cannot interrupt work already
-        // running there or a synchronous engine submit. After submit, Gen owns cancellation.
-        let mut gen = tokio::select! {
-            biased;
-            _ = tx.closed() => return,
-            r = start(&app, &p, pass, received_at) => match r {
-                Ok(g) => g,
-                Err(e) => {
-                    send_all(&tx, wire.error(&e)).await;
-                    return;
-                }
-            },
         };
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
@@ -3003,6 +3164,7 @@ pub(crate) mod tests {
                 max_sessions: 16,
                 name: "test-sparse".into(),
                 caps: HELLO_CAP_SPARSE_IMAGES,
+                features: 0,
             });
             wr.write_all(&hello.encode()).await.unwrap();
             let mut engine_sessions: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
